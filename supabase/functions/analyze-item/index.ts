@@ -1,0 +1,308 @@
+import { createClient } from "@supabase/supabase-js";
+import { z } from "zod";
+import { logError, logInfo } from "../_shared/logger.ts";
+import {
+  analyzeImageWithMistralVision,
+  buildEmbeddingText,
+  createMistralEmbedding,
+  DEFAULT_EMBED_MODEL,
+  DEFAULT_OCR_MODEL,
+  DEFAULT_VISION_MODEL,
+  detectImageMimeType,
+  extractOcrWithMistral,
+  MistralError,
+  type StoredAiOutput,
+  uint8ArrayToBase64,
+} from "../_shared/mistral.ts";
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+const RequestSchema = z.object({
+  itemId: z.string().uuid("itemId must be a valid UUID"),
+});
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      "Content-Type": "application/json",
+    },
+  });
+}
+
+Deno.serve(async (req: Request): Promise<Response> => {
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { headers: CORS_HEADERS });
+  }
+
+  if (req.method !== "POST") {
+    return jsonResponse({ errorCode: "METHOD_NOT_ALLOWED", message: "Use POST." }, 405);
+  }
+
+  const startedAt = Date.now();
+  const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+  const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+  const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+  const mistralApiKey = Deno.env.get("MISTRAL_API_KEY") ?? "";
+
+  if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceKey) {
+    return jsonResponse(
+      { errorCode: "SERVER_MISCONFIGURED", message: "Missing Supabase runtime configuration." },
+      500,
+    );
+  }
+  if (!mistralApiKey) {
+    return jsonResponse(
+      { errorCode: "MISSING_MISTRAL_KEY", message: "MISTRAL_API_KEY is not configured." },
+      500,
+    );
+  }
+
+  const authHeader = req.headers.get("Authorization") ?? "";
+  if (!authHeader.startsWith("Bearer ")) {
+    return jsonResponse({ errorCode: "UNAUTHORIZED", message: "Missing bearer token." }, 401);
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return jsonResponse({ errorCode: "INVALID_JSON", message: "Malformed JSON body." }, 400);
+  }
+
+  const parsedReq = RequestSchema.safeParse(rawBody);
+  if (!parsedReq.success) {
+    return jsonResponse(
+      {
+        errorCode: "INVALID_INPUT",
+        message: parsedReq.error.issues[0]?.message ?? "Invalid request payload.",
+      },
+      400,
+    );
+  }
+
+  const { itemId } = parsedReq.data;
+
+  const token = authHeader.slice("Bearer ".length).trim();
+  const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+    global: { headers: { Authorization: authHeader } },
+  });
+  const { data: authData, error: authError } = await userClient.auth.getUser(token);
+  if (authError || !authData?.user) {
+    return jsonResponse({ errorCode: "UNAUTHORIZED", message: "Invalid session token." }, 401);
+  }
+
+  const callerId = authData.user.id;
+  const serviceClient = createClient(supabaseUrl, supabaseServiceKey);
+
+  const { data: item, error: itemFetchError } = await serviceClient
+    .from("items")
+    .select("id, owner_id, type, image_path, status")
+    .eq("id", itemId)
+    .maybeSingle();
+
+  if (itemFetchError) {
+    logError({
+      event: "analyze_item_fetch_failed",
+      itemId,
+      userId: callerId,
+      errorCode: "DB_FETCH_FAILED",
+      detail: itemFetchError.message,
+    });
+    return jsonResponse({ errorCode: "DB_FETCH_FAILED", message: "Failed to load item." }, 500);
+  }
+
+  if (!item) {
+    return jsonResponse({ errorCode: "ITEM_NOT_FOUND", message: "Item not found." }, 404);
+  }
+
+  if (item.owner_id !== callerId) {
+    return jsonResponse(
+      { errorCode: "FORBIDDEN", message: "Only the item owner can analyze this item." },
+      403,
+    );
+  }
+
+  // Idempotent short-circuit for already processed items; allow 'processing' or retrying 'failed'.
+  if (item.status !== "processing" && item.status !== "failed") {
+    logInfo({
+      event: "analyze_item_idempotent_skip",
+      itemId,
+      userId: callerId,
+      status: item.status,
+    });
+    return jsonResponse({
+      ok: true,
+      alreadyProcessed: true,
+      itemId,
+      status: item.status,
+    });
+  }
+
+  try {
+    if (item.status === "failed") {
+      await serviceClient
+        .from("items")
+        .update({ status: "processing", error_code: null })
+        .eq("id", itemId);
+    }
+
+    logInfo({ event: "analyze_item_started", itemId, userId: callerId, status: "processing" });
+
+    const { data: imageBlob, error: downloadError } = await serviceClient.storage
+      .from("item-images")
+      .download(item.image_path);
+
+    if (downloadError || !imageBlob) {
+      throw new MistralError(
+        "STORAGE_DOWNLOAD_FAILED",
+        downloadError?.message ?? "Failed to download item image.",
+        404,
+      );
+    }
+
+    const imageBytes = new Uint8Array(await imageBlob.arrayBuffer());
+    if (imageBytes.byteLength === 0 || imageBytes.byteLength > MAX_IMAGE_BYTES) {
+      throw new MistralError(
+        "IMAGE_SIZE_INVALID",
+        `Image size ${imageBytes.byteLength} bytes exceeds limit.`,
+        400,
+      );
+    }
+
+    const mimeType = detectImageMimeType(item.image_path, imageBlob.type);
+    const dataUrl = `data:${mimeType};base64,${uint8ArrayToBase64(imageBytes)}`;
+
+    const visionModel = Deno.env.get("MISTRAL_VISION_MODEL") ?? DEFAULT_VISION_MODEL;
+    const ocrModel = Deno.env.get("MISTRAL_OCR_MODEL") ?? DEFAULT_OCR_MODEL;
+    const embedModel = Deno.env.get("MISTRAL_EMBED_MODEL") ?? DEFAULT_EMBED_MODEL;
+
+    const [vision, ocr] = await Promise.all([
+      analyzeImageWithMistralVision(dataUrl, mistralApiKey, visionModel),
+      extractOcrWithMistral(dataUrl, mistralApiKey, ocrModel),
+    ]);
+
+    const storedAi: StoredAiOutput = {
+      ...vision,
+      ocrText: ocr.ocrText,
+      containsId: ocr.containsId,
+    };
+
+    if (!vision.isValidItem) {
+      const { error: rejectErr } = await serviceClient
+        .from("items")
+        .update({
+          status: "rejected",
+          ai: storedAi,
+          error_code: "INVALID_ITEM_IMAGE",
+        })
+        .eq("id", itemId);
+
+      if (rejectErr) {
+        throw new MistralError("DB_UPDATE_FAILED", rejectErr.message, 500);
+      }
+
+      logInfo({
+        event: "analyze_item_rejected",
+        itemId,
+        userId: callerId,
+        status: "rejected",
+        durationMs: Date.now() - startedAt,
+      });
+
+      return jsonResponse({
+        ok: true,
+        itemId,
+        status: "rejected",
+        ai: storedAi,
+      });
+    }
+
+    const embeddingText = buildEmbeddingText(storedAi);
+    const embedding = await createMistralEmbedding(embeddingText, mistralApiKey, embedModel);
+
+    const { error: vectorErr } = await serviceClient
+      .from("item_vectors")
+      .upsert(
+        {
+          item_id: itemId,
+          embedding: JSON.stringify(embedding),
+        },
+        { onConflict: "item_id" },
+      );
+
+    if (vectorErr) {
+      throw new MistralError("DB_VECTOR_UPSERT_FAILED", vectorErr.message, 500);
+    }
+
+    const { error: analyzedErr } = await serviceClient
+      .from("items")
+      .update({
+        status: "analyzed",
+        ai: storedAi,
+        error_code: null,
+      })
+      .eq("id", itemId);
+
+    if (analyzedErr) {
+      throw new MistralError("DB_UPDATE_FAILED", analyzedErr.message, 500);
+    }
+
+    const { error: activeErr } = await serviceClient
+      .from("items")
+      .update({ status: "active" })
+      .eq("id", itemId);
+
+    if (activeErr) {
+      throw new MistralError("DB_UPDATE_FAILED", activeErr.message, 500);
+    }
+
+    logInfo({
+      event: "analyze_item_completed",
+      itemId,
+      userId: callerId,
+      status: "active",
+      category: storedAi.category,
+      containsId: storedAi.containsId,
+      durationMs: Date.now() - startedAt,
+    });
+
+    return jsonResponse({
+      ok: true,
+      itemId,
+      status: "active",
+      ai: storedAi,
+    });
+  } catch (err) {
+    const errorCode = err instanceof MistralError ? err.errorCode : "ANALYZE_UNEXPECTED_ERROR";
+    const statusCode = err instanceof MistralError ? err.statusCode : 500;
+    const message = err instanceof Error ? err.message : "Unexpected error";
+
+    await serviceClient
+      .from("items")
+      .update({
+        status: "failed",
+        error_code: errorCode,
+      })
+      .eq("id", itemId);
+
+    logError({
+      event: "analyze_item_failed",
+      itemId,
+      userId: callerId,
+      status: "failed",
+      errorCode,
+      detail: message.slice(0, 200),
+      durationMs: Date.now() - startedAt,
+    });
+
+    return jsonResponse({ ok: false, itemId, status: "failed", errorCode }, statusCode);
+  }
+});
