@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/constants/categories.dart';
 import '../../core/models/item_model.dart';
 import '../../core/utils/ocr_masking.dart';
 import 'post_controller.dart';
@@ -24,6 +25,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
   final _picker = ImagePicker();
 
   ItemType _selectedType = ItemType.lost;
+  ItemCategory? _selectedCategory;
   XFile? _pickedImage;
 
   @override
@@ -77,6 +79,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
           locationText: _locationController.text,
           note: _noteController.text,
           imagePathOnDevice: _pickedImage!.path,
+          userCategory: _selectedCategory,
         );
   }
 
@@ -89,6 +92,8 @@ class _PostScreenState extends ConsumerState<PostScreen> {
           'To read printed labels, your original photo is sent to OCR.space '
           '(an external OCR service) before FindIt masks student IDs or long '
           'numbers on its server.\n\n'
+          'Visual object labeling and dominant color extraction run locally '
+          'on your device.\n\n'
           'If your photo includes sensitive identification numbers you do not '
           'want processed externally, please cover them before submitting.',
         ),
@@ -115,6 +120,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
     setState(() {
       _pickedImage = null;
       _selectedType = ItemType.lost;
+      _selectedCategory = null;
     });
   }
 
@@ -233,6 +239,29 @@ class _PostScreenState extends ConsumerState<PostScreen> {
                 },
               ),
               const SizedBox(height: 12),
+              DropdownButtonFormField<ItemCategory?>(
+                initialValue: _selectedCategory,
+                decoration: const InputDecoration(
+                  labelText: 'Category (Optional)',
+                  prefixIcon: Icon(Icons.category_outlined),
+                ),
+                items: [
+                  const DropdownMenuItem<ItemCategory?>(
+                    value: null,
+                    child: Text('Auto-detect (On-Device ML Kit)'),
+                  ),
+                  ...ItemCategory.values.map(
+                    (cat) => DropdownMenuItem<ItemCategory?>(
+                      value: cat,
+                      child: Text(cat.label),
+                    ),
+                  ),
+                ],
+                onChanged: isLocked
+                    ? null
+                    : (val) => setState(() => _selectedCategory = val),
+              ),
+              const SizedBox(height: 12),
               TextFormField(
                 controller: _locationController,
                 enabled: !isLocked,
@@ -274,6 +303,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
                       child: Text(
                         'Text scan notice: Original photos are sent to OCR.space '
                         'servers before FindIt masks ID digits on the backend. '
+                        'Object labels and colors are extracted on-device. '
                         'Cover sensitive ID digits if needed before uploading.',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: colorScheme.onSurfaceVariant,
@@ -370,8 +400,8 @@ class _PostStatusCard extends StatelessWidget {
       case PostStage.idle:
         return const SizedBox.shrink();
       case PostStage.compressing:
-        statusTitle = 'Compressing photo...';
-        statusSubtitle = 'Optimizing JPEG (<= 900 KB, max 1280px).';
+        statusTitle = 'Preparing photo...';
+        statusSubtitle = 'Labeling on-device with ML Kit and optimizing JPEG (<= 900 KB, max 1280px).';
         statusIcon = Icons.photo_size_select_large;
         accentColor = colorScheme.primary;
       case PostStage.uploading:
@@ -380,15 +410,15 @@ class _PostStatusCard extends StatelessWidget {
         statusIcon = Icons.cloud_upload_outlined;
         accentColor = colorScheme.primary;
       case PostStage.analyzing:
-        statusTitle = 'AI is reading your photo...';
+        statusTitle = 'Scanning text with OCR.space...';
         statusSubtitle =
-            'Extracting category, colors, brand, and masked label text.';
-        statusIcon = Icons.auto_awesome;
+            'Extracting label text (with ID masking) and validating metadata.';
+        statusIcon = Icons.document_scanner_outlined;
         accentColor = colorScheme.primary;
       case PostStage.analyzed:
         statusTitle = 'Analyzed & Active';
         statusSubtitle =
-            'Your item is live and being checked for matching items.';
+            'Your item is live and indexed for campus lexical matching.';
         statusIcon = Icons.check_circle_outline;
         accentColor = colorScheme.primary;
       case PostStage.rejected:
@@ -399,7 +429,7 @@ class _PostStatusCard extends StatelessWidget {
         accentColor = colorScheme.error;
       case PostStage.failed:
         statusTitle = postState.item != null
-            ? 'AI Analysis Unavailable'
+            ? 'Analysis Unavailable'
             : 'Upload Failed';
         statusSubtitle =
             postState.errorMessage ?? 'Something went wrong while posting.';
@@ -457,7 +487,22 @@ class _PostStatusCard extends StatelessWidget {
                 const SizedBox(height: 10),
                 Text(ai.description, style: theme.textTheme.bodyMedium),
               ],
-              if (ai.features.isNotEmpty) ...[
+              if (ai.labels.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: ai.labels
+                      .map(
+                        (l) => Chip(
+                          label: Text(
+                            '${l.label} (${(l.confidence * 100).round()}%)',
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ] else if (ai.features.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 6,
@@ -493,7 +538,7 @@ class _PostStatusCard extends StatelessWidget {
                       onPressed: item != null ? onRetryAnalyze : onRetryUpload,
                       icon: const Icon(Icons.refresh),
                       label: Text(
-                        item != null ? 'Retry AI Analysis' : 'Retry Upload',
+                        item != null ? 'Retry Analysis' : 'Retry Upload',
                       ),
                     ),
                   ),

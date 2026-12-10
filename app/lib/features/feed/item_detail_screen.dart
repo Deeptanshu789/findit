@@ -119,7 +119,7 @@ class ItemDetailScreen extends ConsumerWidget {
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              'AI Analysis',
+                              'Item Analysis',
                               style: theme.textTheme.titleMedium?.copyWith(
                                 fontWeight: FontWeight.w600,
                               ),
@@ -150,7 +150,22 @@ class ItemDetailScreen extends ConsumerWidget {
                                 .toList(),
                           ),
                         ],
-                        if (ai.features.isNotEmpty) ...[
+                        if (ai.labels.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: ai.labels
+                                .map(
+                                  (l) => Chip(
+                                    label: Text(
+                                      '${l.label} (${(l.confidence * 100).round()}%)',
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                          ),
+                        ] else if (ai.features.isNotEmpty) ...[
                           const SizedBox(height: 10),
                           Wrap(
                             spacing: 6,
@@ -193,8 +208,8 @@ class ItemDetailScreen extends ConsumerWidget {
                   icon: const Icon(Icons.auto_awesome),
                   label: Text(
                     item.status == ItemStatus.failed
-                        ? 'Retry AI Analysis'
-                        : 'Run AI Analysis',
+                        ? 'Retry Analysis'
+                        : 'Run Analysis',
                   ),
                 ),
               ],
@@ -372,8 +387,8 @@ class ItemDetailScreen extends ConsumerWidget {
           SnackBar(
             content: Text(
               response.status >= 400
-                  ? 'AI analysis returned HTTP ${response.status}. Try again later.'
-                  : 'AI analysis requested.',
+                  ? 'Analysis service returned HTTP ${response.status}. Try again later.'
+                  : 'Item analysis requested.',
             ),
           ),
         );
@@ -381,7 +396,7 @@ class ItemDetailScreen extends ConsumerWidget {
     } catch (e) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not reach AI analysis service: $e')),
+          SnackBar(content: Text('Could not reach analysis service: $e')),
         );
       }
     }
