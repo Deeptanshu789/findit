@@ -1,4 +1,5 @@
 import '../constants/categories.dart';
+import '../utils/image_labeling.dart';
 
 enum ItemType {
   lost('lost', 'Lost'),
@@ -41,12 +42,14 @@ class ItemAiData {
     required this.colors,
     this.brand,
     required this.features,
+    this.labels = const [],
     required this.description,
     this.ocrText,
     this.containsId = false,
     this.ocrProvider,
     this.ocrStatus,
     this.ocrOutcomeCode,
+    this.visionProvider,
   });
 
   final bool isValidItem;
@@ -54,14 +57,27 @@ class ItemAiData {
   final List<String> colors;
   final String? brand;
   final List<String> features;
+  final List<ImageLabelResult> labels;
   final String description;
   final String? ocrText;
   final bool containsId;
   final String? ocrProvider;
   final String? ocrStatus;
   final String? ocrOutcomeCode;
+  final String? visionProvider;
 
   factory ItemAiData.fromJson(Map<String, dynamic> json) {
+    final rawLabels = json['labels'] as List<dynamic>? ?? const [];
+    final parsedLabels = rawLabels
+        .whereType<Map<dynamic, dynamic>>()
+        .map(
+          (entry) => ImageLabelResult.fromJson(
+            entry.map((k, v) => MapEntry(k.toString(), v)),
+          ),
+        )
+        .where((l) => l.label.isNotEmpty)
+        .toList();
+
     return ItemAiData(
       isValidItem: json['isValidItem'] as bool? ?? true,
       category: ItemCategory.fromValue(json['category'] as String?),
@@ -76,6 +92,7 @@ class ItemAiData {
           .map((e) => e.toString())
           .where((e) => e.isNotEmpty)
           .toList(),
+      labels: parsedLabels,
       description: (json['description'] as String? ?? '').trim(),
       ocrText: (json['ocrText'] as String?)?.trim().isEmpty == true
           ? null
@@ -91,6 +108,10 @@ class ItemAiData {
           (json['ocrOutcomeCode'] as String?)?.trim().isEmpty == true
           ? null
           : (json['ocrOutcomeCode'] as String?),
+      visionProvider:
+          (json['visionProvider'] as String?)?.trim().isEmpty == true
+          ? null
+          : (json['visionProvider'] as String?),
     );
   }
 }
