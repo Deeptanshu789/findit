@@ -1,11 +1,14 @@
-import { assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
+import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@1.0.19";
 import {
   analyzeImageWithMistralVision,
   buildEmbeddingText,
+  buildMistralHeaders,
   createMistralEmbedding,
   EXPECTED_EMBEDDING_DIM,
   extractOcrWithMistral,
+  fetchMistralWithRetry,
   MistralError,
+  normalizeMistralApiKey,
   sanitizeOcrText,
   uint8ArrayToBase64,
   VisionAnalysisSchema,
@@ -156,4 +159,164 @@ Deno.test("createMistralEmbedding validates exact 1024 vector dimension", async 
     MistralError,
     "Expected 1024-dim embedding",
   );
+});
+
+Deno.test("normalizeMistralApiKey rejects missing, empty, or whitespace-only keys", () => {
+  for (const blank of ["", "   ", "\r\n\t "]) {
+    const err = assertThrows(
+      () => normalizeMistralApiKey(blank),
+      MistralError,
+    );
+    assertEquals(err.errorCode, "MISSING_MISTRAL_KEY");
+    assertEquals(err.statusCode, 500);
+  }
+});
+
+Deno.test("normalizeMistralApiKey trims leading/trailing whitespace and rejects internal control chars", () => {
+  assertEquals(normalizeMistralApiKey("  mistral_abc123\r\n "), "mistral_abc123");
+
+  for (
+    const invalid of [
+      "abc\ndef",
+      "abc\rdef",
+      "abc\x00def",
+      "abc\tdef",
+      "abc def",
+      "abc•def",
+    ]
+  ) {
+    const err = assertThrows(
+      () => normalizeMistralApiKey(invalid),
+      MistralError,
+    );
+    assertEquals(err.errorCode, "INVALID_MISTRAL_KEY");
+    assertEquals(err.statusCode, 500);
+    assertEquals(err.message.includes(invalid), false);
+  }
+});
+
+Deno.test("buildMistralHeaders constructs valid Headers and trims key before fetch", () => {
+  const headers = buildMistralHeaders("  sk_test_trimmed\n");
+  assertEquals(headers instanceof Headers, true);
+  assertEquals(headers.get("Content-Type"), "application/json");
+  assertEquals(headers.get("Authorization"), "Bearer sk_test_trimmed");
+});
+
+Deno.test("fetchMistralWithRetry distinguishes header TypeError from genuine network errors", async () => {
+  let headerCalls = 0;
+  const headerErrFetch: typeof fetch = () => {
+    headerCalls++;
+    return Promise.reject(new TypeError("failed to parse header value"));
+  };
+
+  const headerErr = await assertRejects(
+    () =>
+      fetchMistralWithRetry(
+        "https://api.mistral.ai/v1/chat/completions",
+        "test-key",
+        {},
+        "MISTRAL_VISION",
+        {
+          fetchImpl: headerErrFetch,
+          sleepImpl: () => Promise.resolve(),
+        },
+      ),
+    MistralError,
+  );
+  assertEquals(headerCalls, 1);
+  assertEquals(headerErr.errorCode, "MISTRAL_VISION_INVALID_REQUEST");
+  assertEquals(headerErr.statusCode, 500);
+
+  let netCalls = 0;
+  const netErrFetch: typeof fetch = () => {
+    netCalls++;
+    return Promise.reject(new Error("connection reset by peer"));
+  };
+
+  const netErr = await assertRejects(
+    () =>
+      fetchMistralWithRetry(
+        "https://api.mistral.ai/v1/chat/completions",
+        "test-key",
+        {},
+        "MISTRAL_VISION",
+        {
+          fetchImpl: netErrFetch,
+          sleepImpl: () => Promise.resolve(),
+          maxAttempts: 3,
+        },
+      ),
+    MistralError,
+  );
+  assertEquals(netCalls, 3);
+  assertEquals(netErr.errorCode, "MISTRAL_VISION_NETWORK");
+  assertEquals(netErr.statusCode, 503);
+});
+
+Deno.test("Vision, OCR, and embedding requests all send trimmed Bearer Headers", async () => {
+  const seenHeaders: Array<{ url: string; auth: string | null; contentType: string | null }> = [];
+  const validVec = Array.from({ length: EXPECTED_EMBEDDING_DIM }, () => 0.02);
+
+  const recordingFetch: typeof fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    seenHeaders.push({
+      url,
+      auth: headers.get("Authorization"),
+      contentType: headers.get("Content-Type"),
+    });
+
+    if (url.endsWith("/chat/completions")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  isValidItem: true,
+                  category: "keys",
+                  colors: ["silver"],
+                  brand: null,
+                  features: ["keychain"],
+                  description: "Silver house keys on ring.",
+                }),
+              },
+            }],
+          }),
+          { status: 200 },
+        ),
+      );
+    }
+    if (url.endsWith("/ocr")) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ pages: [{ markdown: "Room 204" }] }), { status: 200 }),
+      );
+    }
+    return Promise.resolve(
+      new Response(JSON.stringify({ data: [{ embedding: validVec }] }), { status: 200 }),
+    );
+  };
+
+  const dirtyKey = "  test-key\r\n";
+  await analyzeImageWithMistralVision(
+    "data:image/jpeg;base64,AAAA",
+    dirtyKey,
+    "mistral-small-latest",
+    { fetchImpl: recordingFetch },
+  );
+  await extractOcrWithMistral(
+    "data:image/jpeg;base64,AAAA",
+    dirtyKey,
+    "mistral-ocr-latest",
+    { fetchImpl: recordingFetch },
+  );
+  await createMistralEmbedding("keys silver", dirtyKey, "mistral-embed", {
+    fetchImpl: recordingFetch,
+  });
+
+  assertEquals(seenHeaders.length, 3);
+  for (const entry of seenHeaders) {
+    assertEquals(entry.auth, "Bearer test-key");
+    assertEquals(entry.contentType, "application/json");
+  }
 });
