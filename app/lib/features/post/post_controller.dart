@@ -1,0 +1,281 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../core/models/item_model.dart';
+import '../../core/supabase/supabase_providers.dart';
+import '../feed/feed_providers.dart';
+import '../profile/profile_providers.dart';
+
+enum PostStage {
+  idle,
+  compressing,
+  uploading,
+  analyzing,
+  analyzed,
+  rejected,
+  failed,
+}
+
+class PostFlowState {
+  const PostFlowState({
+    this.stage = PostStage.idle,
+    this.itemId,
+    this.item,
+    this.errorMessage,
+    this.invocationFailed = false,
+  });
+
+  final PostStage stage;
+  final String? itemId;
+  final ItemModel? item;
+  final String? errorMessage;
+  final bool invocationFailed;
+
+  bool get isBusy =>
+      stage == PostStage.compressing ||
+      stage == PostStage.uploading ||
+      stage == PostStage.analyzing;
+
+  PostFlowState copyWith({
+    PostStage? stage,
+    String? itemId,
+    ItemModel? item,
+    String? errorMessage,
+    bool? invocationFailed,
+    bool clearError = false,
+  }) {
+    return PostFlowState(
+      stage: stage ?? this.stage,
+      itemId: itemId ?? this.itemId,
+      item: item ?? this.item,
+      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+      invocationFailed: invocationFailed ?? this.invocationFailed,
+    );
+  }
+}
+
+final postControllerProvider = NotifierProvider<PostController, PostFlowState>(
+  PostController.new,
+);
+
+class PostController extends Notifier<PostFlowState> {
+  static const _uuid = Uuid();
+  StreamSubscription<List<Map<String, dynamic>>>? _itemSubscription;
+
+  @override
+  PostFlowState build() {
+    ref.onDispose(_cancelSubscription);
+    return const PostFlowState();
+  }
+
+  void _cancelSubscription() {
+    _itemSubscription?.cancel();
+    _itemSubscription = null;
+  }
+
+  void reset() {
+    _cancelSubscription();
+    state = const PostFlowState();
+  }
+
+  Future<Uint8List> _compressImage(String filePath) async {
+    final compressed = await FlutterImageCompress.compressWithFile(
+      filePath,
+      minWidth: 1280,
+      minHeight: 1280,
+      quality: 80,
+      format: CompressFormat.jpeg,
+    );
+    if (compressed == null || compressed.isEmpty) {
+      throw Exception('Image compression returned empty bytes.');
+    }
+    return compressed;
+  }
+
+  Future<void> submitItem({
+    required ItemType type,
+    required String title,
+    required String locationText,
+    required String note,
+    required String imagePathOnDevice,
+  }) async {
+    final client = ref.read(supabaseClientProvider);
+    final user = client.auth.currentUser;
+    if (user == null) {
+      state = state.copyWith(
+        stage: PostStage.failed,
+        errorMessage: 'You must be signed in to post an item.',
+      );
+      return;
+    }
+
+    _cancelSubscription();
+    final itemId = _uuid.v4();
+    final storagePath = '${user.id}/$itemId.jpg';
+
+    try {
+      state = PostFlowState(stage: PostStage.compressing, itemId: itemId);
+
+      final bytes = await _compressImage(imagePathOnDevice);
+
+      state = state.copyWith(stage: PostStage.uploading, clearError: true);
+
+      await client.storage
+          .from('item-images')
+          .uploadBinary(
+            storagePath,
+            bytes,
+            fileOptions: const FileOptions(
+              contentType: 'image/jpeg',
+              upsert: false,
+            ),
+          );
+
+      final inserted = await client
+          .from('items')
+          .insert({
+            'id': itemId,
+            'owner_id': user.id,
+            'type': type.value,
+            'title': title.trim(),
+            'note': note.trim(),
+            'location_text': locationText.trim(),
+            'image_path': storagePath,
+            'status': 'processing',
+          })
+          .select()
+          .single();
+
+      final initialItem = ItemModel.fromJson(inserted);
+      state = state.copyWith(
+        stage: PostStage.analyzing,
+        item: initialItem,
+        invocationFailed: false,
+        clearError: true,
+      );
+
+      _subscribeToItem(itemId);
+      await _invokeAnalyzeItem(itemId);
+    } catch (e) {
+      state = state.copyWith(
+        stage: PostStage.failed,
+        errorMessage: e.toString(),
+      );
+    }
+  }
+
+  Future<void> retryAnalyze() async {
+    final itemId = state.itemId;
+    if (itemId == null) return;
+
+    state = state.copyWith(
+      stage: PostStage.analyzing,
+      invocationFailed: false,
+      clearError: true,
+    );
+    _subscribeToItem(itemId);
+    await _invokeAnalyzeItem(itemId);
+  }
+
+  Future<void> _invokeAnalyzeItem(String itemId) async {
+    final client = ref.read(supabaseClientProvider);
+    try {
+      final response = await client.functions.invoke(
+        'analyze-item',
+        body: {'itemId': itemId},
+      );
+      if (response.status >= 400) {
+        state = state.copyWith(
+          stage: PostStage.failed,
+          invocationFailed: true,
+          errorMessage:
+              'Analysis service returned HTTP ${response.status}. You can retry safely.',
+        );
+      }
+      // Refresh row once in case Realtime update already fired or was missed.
+      await _refreshItemSnapshot(itemId);
+    } catch (e) {
+      await _refreshItemSnapshot(itemId);
+      if (state.stage == PostStage.analyzing) {
+        state = state.copyWith(
+          stage: PostStage.failed,
+          invocationFailed: true,
+          errorMessage:
+              'AI analysis could not be reached yet ($e). Tap Retry Analysis.',
+        );
+      }
+    }
+  }
+
+  Future<void> _refreshItemSnapshot(String itemId) async {
+    try {
+      final client = ref.read(supabaseClientProvider);
+      final row = await client
+          .from('items')
+          .select()
+          .eq('id', itemId)
+          .maybeSingle();
+      if (row != null) {
+        _applyItemUpdate(ItemModel.fromJson(row));
+      }
+    } catch (_) {
+      // Snapshot refresh is best-effort alongside Realtime stream.
+    }
+  }
+
+  void _subscribeToItem(String itemId) {
+    _cancelSubscription();
+    final client = ref.read(supabaseClientProvider);
+    _itemSubscription = client
+        .from('items')
+        .stream(primaryKey: ['id'])
+        .eq('id', itemId)
+        .listen(
+          (rows) {
+            if (rows.isEmpty) return;
+            _applyItemUpdate(ItemModel.fromJson(rows.first));
+          },
+          onError: (_) {
+            // Keep UI functional even if stream drops temporarily.
+          },
+        );
+  }
+
+  void _applyItemUpdate(ItemModel updated) {
+    PostStage nextStage;
+    switch (updated.status) {
+      case ItemStatus.processing:
+        nextStage = PostStage.analyzing;
+      case ItemStatus.analyzed:
+      case ItemStatus.active:
+      case ItemStatus.resolved:
+        nextStage = PostStage.analyzed;
+      case ItemStatus.rejected:
+        nextStage = PostStage.rejected;
+      case ItemStatus.failed:
+      case ItemStatus.expired:
+        nextStage = PostStage.failed;
+    }
+
+    state = state.copyWith(
+      stage: nextStage,
+      item: updated,
+      invocationFailed: false,
+      errorMessage: updated.status == ItemStatus.failed
+          ? 'AI analysis failed (${updated.errorCode ?? 'UNKNOWN_ERROR'}). You can retry.'
+          : null,
+      clearError: updated.status != ItemStatus.failed,
+    );
+
+    if (nextStage == PostStage.analyzed || nextStage == PostStage.rejected) {
+      ref.invalidate(feedItemsProvider);
+      ref.invalidate(myItemsProvider);
+      ref.invalidate(impactCountersProvider);
+    }
+  }
+}
