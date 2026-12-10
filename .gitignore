@@ -29,6 +29,18 @@ secrets.properties
 *.secrets.properties
 keystore.properties
 signing.properties
+app/assets/config/app_config.json
+app/config/*.local.json
+*.local.json
+
+# Flutter / Dart Tooling
+.dart_tool/
+**/.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+app/coverage/
 
 # Certificates, Private Keys & Keystores
 *.jks
