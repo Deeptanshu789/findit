@@ -1,10 +1,13 @@
 import 'dart:io';
 
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/item_model.dart';
+import '../../core/utils/ocr_masking.dart';
+import 'post_controller.dart';
 
 class PostScreen extends ConsumerStatefulWidget {
   const PostScreen({super.key});
@@ -50,7 +53,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
     }
   }
 
-  void _submitShell() {
+  Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
     if (_pickedImage == null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -59,22 +62,43 @@ class _PostScreenState extends ConsumerState<PostScreen> {
       return;
     }
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text(
-          'Post form validated. Upload & AI analysis pipeline will be connected in Step 3.',
-        ),
-      ),
-    );
+    await ref
+        .read(postControllerProvider.notifier)
+        .submitItem(
+          type: _selectedType,
+          title: _titleController.text,
+          locationText: _locationController.text,
+          note: _noteController.text,
+          imagePathOnDevice: _pickedImage!.path,
+        );
+  }
+
+  void _resetForm() {
+    ref.read(postControllerProvider.notifier).reset();
+    _titleController.clear();
+    _locationController.clear();
+    _noteController.clear();
+    setState(() {
+      _pickedImage = null;
+      _selectedType = ItemType.lost;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    final postState = ref.watch(postControllerProvider);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final isLocked = postState.isBusy || postState.stage == PostStage.analyzed;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Post Item')),
+      appBar: AppBar(
+        title: const Text('Post Item'),
+        actions: [
+          if (postState.stage != PostStage.idle && !postState.isBusy)
+            TextButton(onPressed: _resetForm, child: const Text('New Post')),
+        ],
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Form(
@@ -96,12 +120,13 @@ class _PostScreenState extends ConsumerState<PostScreen> {
                   ),
                 ],
                 selected: {_selectedType},
-                onSelectionChanged: (val) =>
-                    setState(() => _selectedType = val.first),
+                onSelectionChanged: isLocked
+                    ? null
+                    : (val) => setState(() => _selectedType = val.first),
               ),
               const SizedBox(height: 16),
               GestureDetector(
-                onTap: () => _showPhotoSourceSheet(),
+                onTap: isLocked ? null : _showPhotoSourceSheet,
                 child: Container(
                   height: 200,
                   decoration: BoxDecoration(
@@ -118,15 +143,16 @@ class _PostScreenState extends ConsumerState<PostScreen> {
                               File(_pickedImage!.path),
                               fit: BoxFit.cover,
                             ),
-                            Positioned(
-                              right: 8,
-                              bottom: 8,
-                              child: FilledButton.tonalIcon(
-                                onPressed: _showPhotoSourceSheet,
-                                icon: const Icon(Icons.edit),
-                                label: const Text('Change'),
+                            if (!isLocked)
+                              Positioned(
+                                right: 8,
+                                bottom: 8,
+                                child: FilledButton.tonalIcon(
+                                  onPressed: _showPhotoSourceSheet,
+                                  icon: const Icon(Icons.edit),
+                                  label: const Text('Change'),
+                                ),
                               ),
-                            ),
                           ],
                         )
                       : Column(
@@ -144,7 +170,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              'AI will automatically tag color, brand & features',
+                              'Compressed to max 1280px JPEG before upload',
                               style: theme.textTheme.bodySmall?.copyWith(
                                 color: colorScheme.onSurfaceVariant,
                               ),
@@ -156,6 +182,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
               const SizedBox(height: 16),
               TextFormField(
                 controller: _titleController,
+                enabled: !isLocked,
                 textInputAction: TextInputAction.next,
                 decoration: const InputDecoration(
                   labelText: 'Title',
@@ -174,6 +201,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
               const SizedBox(height: 12),
               TextFormField(
                 controller: _locationController,
+                enabled: !isLocked,
                 textInputAction: TextInputAction.next,
                 decoration: const InputDecoration(
                   labelText: 'Campus Location',
@@ -184,6 +212,7 @@ class _PostScreenState extends ConsumerState<PostScreen> {
               const SizedBox(height: 12),
               TextFormField(
                 controller: _noteController,
+                enabled: !isLocked,
                 maxLines: 3,
                 decoration: const InputDecoration(
                   labelText: 'Additional Notes',
@@ -191,11 +220,24 @@ class _PostScreenState extends ConsumerState<PostScreen> {
                 ),
               ),
               const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: _submitShell,
-                icon: const Icon(Icons.cloud_upload_outlined),
-                label: const Text('Submit Item'),
-              ),
+              if (postState.stage == PostStage.idle)
+                FilledButton.icon(
+                  onPressed: _submit,
+                  icon: const Icon(Icons.cloud_upload_outlined),
+                  label: const Text('Submit Item'),
+                ),
+              if (postState.stage != PostStage.idle) ...[
+                _PostStatusCard(
+                  postState: postState,
+                  onRetryAnalyze: () =>
+                      ref.read(postControllerProvider.notifier).retryAnalyze(),
+                  onRetryUpload: _submit,
+                  onViewItem: postState.item != null
+                      ? () => context.push('/item/${postState.item!.id}')
+                      : null,
+                  onReset: _resetForm,
+                ),
+              ],
             ],
           ),
         ),
@@ -226,6 +268,203 @@ class _PostScreenState extends ConsumerState<PostScreen> {
                 _pickImage(ImageSource.gallery);
               },
             ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PostStatusCard extends StatelessWidget {
+  const _PostStatusCard({
+    required this.postState,
+    required this.onRetryAnalyze,
+    required this.onRetryUpload,
+    required this.onReset,
+    this.onViewItem,
+  });
+
+  final PostFlowState postState;
+  final VoidCallback onRetryAnalyze;
+  final VoidCallback onRetryUpload;
+  final VoidCallback onReset;
+  final VoidCallback? onViewItem;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final item = postState.item;
+    final ai = item?.ai;
+
+    String statusTitle;
+    String statusSubtitle;
+    IconData statusIcon;
+    Color accentColor;
+
+    switch (postState.stage) {
+      case PostStage.idle:
+        return const SizedBox.shrink();
+      case PostStage.compressing:
+        statusTitle = 'Compressing photo...';
+        statusSubtitle = 'Optimizing JPEG (max 1280px, quality 80).';
+        statusIcon = Icons.photo_size_select_large;
+        accentColor = colorScheme.primary;
+      case PostStage.uploading:
+        statusTitle = 'Uploading...';
+        statusSubtitle = 'Saving photo securely to private storage.';
+        statusIcon = Icons.cloud_upload_outlined;
+        accentColor = colorScheme.primary;
+      case PostStage.analyzing:
+        statusTitle = 'AI is reading your photo...';
+        statusSubtitle =
+            'Extracting category, colors, brand, and masked label text.';
+        statusIcon = Icons.auto_awesome;
+        accentColor = colorScheme.primary;
+      case PostStage.analyzed:
+        statusTitle = 'Analyzed & Active';
+        statusSubtitle =
+            'Your item is live and being checked for matching items.';
+        statusIcon = Icons.check_circle_outline;
+        accentColor = colorScheme.primary;
+      case PostStage.rejected:
+        statusTitle = 'Photo Rejected';
+        statusSubtitle =
+            'Please upload a clear photo showing a single lost or found item.';
+        statusIcon = Icons.block;
+        accentColor = colorScheme.error;
+      case PostStage.failed:
+        statusTitle = postState.item != null
+            ? 'AI Analysis Unavailable'
+            : 'Upload Failed';
+        statusSubtitle =
+            postState.errorMessage ?? 'Something went wrong while posting.';
+        statusIcon = Icons.error_outline;
+        accentColor = colorScheme.error;
+    }
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(statusIcon, color: accentColor),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    statusTitle,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: accentColor,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              statusSubtitle,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            if (postState.isBusy) ...[
+              const SizedBox(height: 12),
+              const LinearProgressIndicator(),
+            ],
+            if (ai != null) ...[
+              const Divider(height: 24),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  Chip(
+                    avatar: Icon(ai.category.icon, size: 16),
+                    label: Text(ai.category.label),
+                  ),
+                  if (ai.brand != null) Chip(label: Text('Brand: ${ai.brand}')),
+                  ...ai.colors.map((c) => Chip(label: Text(c))),
+                ],
+              ),
+              if (ai.description.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(ai.description, style: theme.textTheme.bodyMedium),
+              ],
+              if (ai.features.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: ai.features
+                      .map((f) => Chip(label: Text(f)))
+                      .toList(),
+                ),
+              ],
+              if (ai.ocrText != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  ai.containsId
+                      ? 'Detected Text (Masked for Privacy)'
+                      : 'Detected Text',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  formatSafeOcrText(ai.ocrText!, containsId: ai.containsId),
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+            ],
+            if (postState.stage == PostStage.failed) ...[
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: item != null ? onRetryAnalyze : onRetryUpload,
+                      icon: const Icon(Icons.refresh),
+                      label: Text(
+                        item != null ? 'Retry AI Analysis' : 'Retry Upload',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            if (postState.stage == PostStage.analyzed &&
+                onViewItem != null) ...[
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: onReset,
+                      child: const Text('Post Another'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: onViewItem,
+                      child: const Text('View Item'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            if (postState.stage == PostStage.rejected) ...[
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: onReset,
+                icon: const Icon(Icons.restart_alt),
+                label: const Text('Try Another Photo'),
+              ),
+            ],
           ],
         ),
       ),

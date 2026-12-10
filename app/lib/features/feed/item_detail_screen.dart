@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 
 import '../../core/models/item_model.dart';
 import '../../core/supabase/supabase_providers.dart';
+import '../../core/utils/ocr_masking.dart';
 import '../../core/widgets/async_state_view.dart';
 import '../../core/widgets/signed_item_image.dart';
 import '../profile/profile_providers.dart';
@@ -171,12 +172,29 @@ class ItemDetailScreen extends ConsumerWidget {
                           ),
                           const SizedBox(height: 4),
                           SelectableText(
-                            ai.ocrText!,
+                            formatSafeOcrText(
+                              ai.ocrText!,
+                              containsId: ai.containsId,
+                            ),
                             style: theme.textTheme.bodySmall,
                           ),
                         ],
                       ],
                     ),
+                  ),
+                ),
+              ],
+              if (isOwner &&
+                  (item.status == ItemStatus.failed ||
+                      item.status == ItemStatus.processing)) ...[
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: () => _retryAnalysis(context, ref, item),
+                  icon: const Icon(Icons.auto_awesome),
+                  label: Text(
+                    item.status == ItemStatus.failed
+                        ? 'Retry AI Analysis'
+                        : 'Run AI Analysis',
                   ),
                 ),
               ],
@@ -331,6 +349,40 @@ class ItemDetailScreen extends ConsumerWidget {
             context,
           ).showSnackBar(SnackBar(content: Text('Failed to delete item: $e')));
         }
+      }
+    }
+  }
+
+  Future<void> _retryAnalysis(
+    BuildContext context,
+    WidgetRef ref,
+    ItemModel item,
+  ) async {
+    try {
+      final client = ref.read(supabaseClientProvider);
+      final response = await client.functions.invoke(
+        'analyze-item',
+        body: {'itemId': item.id},
+      );
+      ref.invalidate(itemDetailProvider(item.id));
+      ref.invalidate(feedItemsProvider);
+      ref.invalidate(myItemsProvider);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              response.status >= 400
+                  ? 'AI analysis returned HTTP ${response.status}. Try again later.'
+                  : 'AI analysis requested.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not reach AI analysis service: $e')),
+        );
       }
     }
   }
