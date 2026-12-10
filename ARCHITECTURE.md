@@ -2,20 +2,31 @@
 
 ## System Overview
 
-FindIt combines a Flutter Android client with a Supabase backend (`ap-south-1` / Mumbai) and isolated server-side AI stages inside Edge Functions. All third-party AI API keys remain strictly on Supabase Edge Functions.
+FindIt combines a Flutter Android client (with on-device ML Kit Image Labeling and local dominant color extraction) and a Supabase backend (`ap-south-1` / Mumbai) running OCR.space Engine 2 and PostgreSQL Full-Text Search + `pg_trgm` lexical matching inside Edge Functions and Postgres RPCs. Zero paid Mistral APIs are used anywhere in the pipeline.
 
 ```mermaid
 flowchart LR
-  App["Flutter App (com.findit.campus)"] -->|1. Progressive JPEG <= 900 KB| Storage["Supabase Storage (item-images private)"]
-  App -->|2. Insert status=processing| DB["Postgres 17 + RLS + pgvector"]
-  App -->|3. JWT POST /analyze-item| Edge["Edge Function (analyze-item)"]
-  Edge -->|4. Service-role download + 900 KB check| Storage
-  Edge -->|5a. HTTPS POST multipart + apikey| OcrSpace["OCR.space Engine 2"]
-  Edge -->|5b. HTTPS POST base64 + Bearer| MistralVision["Mistral Vision (mistral-small-latest)"]
-  Edge -->|6. Masked OCR + Vision JSON -> 1024-dim embed| MistralEmbed["Mistral Embeddings (mistral-embed)"]
-  Edge -->|7. Persist vectors, masked AI JSON, status=active| DB
-  DB -->|8. Live item status updates| App
+  App["Flutter App (com.findit.campus)"] -->|1. On-device ML Kit Labels + Local Colors| App
+  App -->|2. Progressive JPEG <= 900 KB| Storage["Supabase Storage (item-images private)"]
+  App -->|3. Insert status=processing| DB["Postgres 17 + RLS + FTS/pg_trgm"]
+  App -->|4. JWT POST /analyze-item + clientAnalysis| Edge["Edge Function (analyze-item)"]
+  Edge -->|5. Service-role download + 900 KB check| Storage
+  Edge -->|6. HTTPS POST multipart + apikey| OcrSpace["OCR.space Engine 2"]
+  Edge -->|7. Validate clientAnalysis + mask OCR + update search fields| DB
+  DB -->|8. Live item status & FTS/trgm candidate search| App
 ```
+
+## On-Device Visual Analysis (`app/lib/core/utils/image_labeling.dart`)
+
+- **Google ML Kit Image Labeling (`google_mlkit_image_labeling`)**:
+  - Uses the bundled base Android model (`com.google.mlkit:image-labeling:17.0.9`) solely for object/scene labeling — **never** for OCR.
+  - Filters out labels below the configurable confidence threshold (`0.50` default), deduplicates case-insensitively, sorts by confidence descending, and caps at `10` labels.
+  - Gracefully degrades to empty labels if ML Kit returns nothing or if invoked in an environment without the native plugin.
+  - **Known Limitation**: General-purpose ML Kit image labeling identifies broad object types (e.g., `Water bottle`, `Backpack`, `Mobile phone`), **not** brand names or fine-grained product models, and bundling the model increases the Android APK size.
+- **Local Dominant Color Extraction**:
+  - Decodes a `64x64` RGBA thumbnail via `dart:ui`, ignores transparent pixels, and classifies RGB/HSV values into the fixed allowlist (`black`, `white`, `gray`, `silver`, `red`, `orange`, `yellow`, `green`, `blue`, `navy`, `purple`, `pink`, `brown`, `gold`, `beige`).
+- **Category Suggestion & User Override**:
+  - `mapLabelsToCategory` maps detected labels + user title/note/location (or an explicit optional category choice in `PostScreen`) to FindIt's `ItemCategory` enum.
 
 ## Client Image Compression & Privacy Gate (`app/`)
 
@@ -24,7 +35,7 @@ flowchart LR
   - Otherwise compresses from the original file (never recompressing already-compressed output) across progressive steps (`1280px` at quality `85 -> 75 -> 65 -> 55`, then `1024px` at `65 -> 55`) and stops on the first output `<= 900 KB`.
   - Throws `ImageSizeLimitException` with a clear user-facing prompt if the photo still exceeds `900 KB`.
 - **External OCR Disclosure (`app/lib/features/post/post_screen.dart`)**:
-  - Displays a persistent notice and requires an explicit first-submission acknowledgment dialog (`ocrPrivacyConsentProvider`) stating that original images are sent to OCR.space servers before FindIt masks ID numbers on the backend.
+  - Displays a persistent notice and requires an explicit first-submission acknowledgment dialog (`ocrPrivacyConsentProvider`) stating that original images are sent to OCR.space servers before FindIt masks ID numbers on the backend, while visual labeling and color extraction run locally.
 
 ## OCR.space Engine 2 Client (`supabase/functions/_shared/ocr_space.ts`)
 
@@ -79,8 +90,17 @@ Typed `OcrSpaceErrorCode` values:
 
 Retries use bounded exponential backoff (`400ms * 2^(attempt-1)`, max 3 attempts) strictly for transient network, timeout, `429`, and `5xx` errors.
 
-## Mistral Vision & Embeddings Isolation (`supabase/functions/_shared/mistral.ts`)
+## Server-Side Metadata Validation (`supabase/functions/_shared/item_metadata.ts`)
 
-- `analyzeImageWithMistralVision` (`mistral-small-latest`) and `createMistralEmbedding` (`mistral-embed`, `1024`-dim) remain isolated from OCR.space.
-- Both share `normalizeMistralApiKey` and `buildMistralHeaders` to prevent header-parsing `TypeError`s from being retried as network errors.
-- **Billing Note**: While OCR uses OCR.space's free tier (within 25,000/month, 500/day/IP, and <= 900 KB/image), Mistral Vision and Embeddings still require active Mistral billing; an unbilled Mistral account causes `analyze-item` to fail with `MISTRAL_VISION_HTTP_402`.
+- `analyze-item` parses `clientAnalysis` with `ClientAnalysisInputSchema` (Zod), enforces bounds (`max 10` deduplicated labels, `max 5` allowlisted dominant colors), resolves the final category from user override / text & OCR keywords / ML Kit suggestion, sets `brand: null` (never inventing unverified brands), and sets `visionProvider: "mlkit_on_device"`.
+- Generates deduplicated `searchKeywords` (excluding masked `•+\d*` runs) and updates `items.ai` and `items.status` exclusively under the service role.
+
+## Lexical Candidate Search & Explainable Scoring (`20261211030000` + `scoring.ts`)
+
+- **Database Layer (`supabase/migrations/20261211030000_fts_trgm_lexical_matching.sql`)**:
+  - Enables `extensions.pg_trgm` and adds `search_text` + `search_tsv` columns on `public.items`, kept synchronized by the `SECURITY DEFINER` trigger `sync_item_search_fields` (which strips `•+\d*` masked tokens before indexing).
+  - Adds GIN indexes (`idx_items_search_tsv_gin`, `idx_items_search_text_trgm_gin`, `idx_items_title_trgm_gin`).
+  - Replaces `public.find_candidates(p_item_id uuid, p_limit int)` (restricted to `service_role`) using OR-joined `tsquery` (`ts_rank_cd`), `pg_trgm` `similarity`, category compatibility, and label/color Jaccard overlap.
+  - **Explicit Scope**: This is lexical and attribute matching — **not** semantic embedding similarity. Legacy `public.item_vectors` from migration `20261210233500` is left untouched in schema history as deprecated/unused.
+- **TypeScript Scoring (`supabase/functions/_shared/scoring.ts`)**:
+  - `scoreCandidateMatch` computes an explainable normalized score in `[0, 1]` combining FTS relevance, trigram similarity, ML Kit label overlap, category agreement, dominant color overlap, and OCR keyword overlap (automatically redistributing OCR weight when neither item has OCR text), and emits a concise human-readable `reason` string.
