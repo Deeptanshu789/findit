@@ -11,6 +11,24 @@ import '../../core/supabase/supabase_providers.dart';
 import '../feed/feed_providers.dart';
 import '../profile/profile_providers.dart';
 
+typedef ImageCompressor = Future<Uint8List> Function(String filePath);
+
+final imageCompressorProvider = Provider<ImageCompressor>((ref) {
+  return (String filePath) async {
+    final compressed = await FlutterImageCompress.compressWithFile(
+      filePath,
+      minWidth: 1280,
+      minHeight: 1280,
+      quality: 80,
+      format: CompressFormat.jpeg,
+    );
+    if (compressed == null || compressed.isEmpty) {
+      throw Exception('Image compression returned empty bytes.');
+    }
+    return compressed;
+  };
+});
+
 enum PostStage {
   idle,
   compressing,
@@ -65,6 +83,7 @@ final postControllerProvider = NotifierProvider<PostController, PostFlowState>(
 
 class PostController extends Notifier<PostFlowState> {
   static const _uuid = Uuid();
+  static const int _maxUploadBytes = 5 * 1024 * 1024;
   StreamSubscription<List<Map<String, dynamic>>>? _itemSubscription;
 
   @override
@@ -81,20 +100,6 @@ class PostController extends Notifier<PostFlowState> {
   void reset() {
     _cancelSubscription();
     state = const PostFlowState();
-  }
-
-  Future<Uint8List> _compressImage(String filePath) async {
-    final compressed = await FlutterImageCompress.compressWithFile(
-      filePath,
-      minWidth: 1280,
-      minHeight: 1280,
-      quality: 80,
-      format: CompressFormat.jpeg,
-    );
-    if (compressed == null || compressed.isEmpty) {
-      throw Exception('Image compression returned empty bytes.');
-    }
-    return compressed;
   }
 
   Future<void> submitItem({
@@ -117,11 +122,18 @@ class PostController extends Notifier<PostFlowState> {
     _cancelSubscription();
     final itemId = _uuid.v4();
     final storagePath = '${user.id}/$itemId.jpg';
+    var uploadedToStorage = false;
 
     try {
       state = PostFlowState(stage: PostStage.compressing, itemId: itemId);
 
-      final bytes = await _compressImage(imagePathOnDevice);
+      final compress = ref.read(imageCompressorProvider);
+      final bytes = await compress(imagePathOnDevice);
+      if (bytes.length > _maxUploadBytes) {
+        throw Exception(
+          'Compressed image exceeds the 5 MB limit. Please choose another photo.',
+        );
+      }
 
       state = state.copyWith(stage: PostStage.uploading, clearError: true);
 
@@ -135,6 +147,7 @@ class PostController extends Notifier<PostFlowState> {
               upsert: false,
             ),
           );
+      uploadedToStorage = true;
 
       final inserted = await client
           .from('items')
@@ -159,9 +172,17 @@ class PostController extends Notifier<PostFlowState> {
         clearError: true,
       );
 
+      ref.invalidate(myItemsProvider);
       _subscribeToItem(itemId);
       await _invokeAnalyzeItem(itemId);
     } catch (e) {
+      if (uploadedToStorage && state.item == null) {
+        try {
+          await client.storage.from('item-images').remove([storagePath]);
+        } catch (_) {
+          // Best-effort cleanup of orphan image if DB insert fails.
+        }
+      }
       state = state.copyWith(
         stage: PostStage.failed,
         errorMessage: e.toString(),
@@ -190,17 +211,20 @@ class PostController extends Notifier<PostFlowState> {
         body: {'itemId': itemId},
       );
       if (response.status >= 400) {
-        state = state.copyWith(
-          stage: PostStage.failed,
-          invocationFailed: true,
-          errorMessage:
-              'Analysis service returned HTTP ${response.status}. You can retry safely.',
-        );
+        await _refreshItemSnapshot(itemId, preserveErrorOnProcessing: true);
+        if (state.stage == PostStage.analyzing) {
+          state = state.copyWith(
+            stage: PostStage.failed,
+            invocationFailed: true,
+            errorMessage:
+                'Analysis service returned HTTP ${response.status}. You can retry safely.',
+          );
+        }
+        return;
       }
-      // Refresh row once in case Realtime update already fired or was missed.
       await _refreshItemSnapshot(itemId);
     } catch (e) {
-      await _refreshItemSnapshot(itemId);
+      await _refreshItemSnapshot(itemId, preserveErrorOnProcessing: true);
       if (state.stage == PostStage.analyzing) {
         state = state.copyWith(
           stage: PostStage.failed,
@@ -212,7 +236,10 @@ class PostController extends Notifier<PostFlowState> {
     }
   }
 
-  Future<void> _refreshItemSnapshot(String itemId) async {
+  Future<void> _refreshItemSnapshot(
+    String itemId, {
+    bool preserveErrorOnProcessing = false,
+  }) async {
     try {
       final client = ref.read(supabaseClientProvider);
       final row = await client
@@ -221,7 +248,11 @@ class PostController extends Notifier<PostFlowState> {
           .eq('id', itemId)
           .maybeSingle();
       if (row != null) {
-        _applyItemUpdate(ItemModel.fromJson(row));
+        final item = ItemModel.fromJson(row);
+        if (preserveErrorOnProcessing && item.status == ItemStatus.processing) {
+          return;
+        }
+        _applyItemUpdate(item);
       }
     } catch (_) {
       // Snapshot refresh is best-effort alongside Realtime stream.
