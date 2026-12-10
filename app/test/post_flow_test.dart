@@ -1,9 +1,12 @@
+import 'dart:typed_data';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:findit/core/constants/categories.dart';
 import 'package:findit/core/models/item_model.dart';
+import 'package:findit/core/utils/image_compression.dart';
 import 'package:findit/core/utils/ocr_masking.dart';
 import 'package:findit/features/post/post_controller.dart';
 import 'package:findit/features/post/post_screen.dart';
@@ -149,6 +152,110 @@ void main() {
 
       expect(find.text('AI Analysis Unavailable'), findsOneWidget);
       expect(find.text('Retry AI Analysis'), findsOneWidget);
+    });
+
+    testWidgets('displays external OCR.space privacy disclosure banner', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            postControllerProvider.overrideWith(
+              () => _FakePostController(const PostFlowState()),
+            ),
+          ],
+          child: const MaterialApp(home: PostScreen()),
+        ),
+      );
+
+      expect(
+        find.textContaining('Original photos are sent to OCR.space servers'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Compressed to <= 900 KB JPEG (max 1280px) before upload'),
+        findsOneWidget,
+      );
+    });
+  });
+
+  group('compressImageForOcrUpload', () {
+    test('avoids recompressing an already compliant JPEG <= 900 KB', () async {
+      final compliantJpeg = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 1, 2]);
+      var compressCalls = 0;
+
+      final result = await compressImageForOcrUpload(
+        'compliant.jpg',
+        readOriginalBytes: (_) async => compliantJpeg,
+        runCompressionStep: (_, _, _) async {
+          compressCalls++;
+          return compliantJpeg;
+        },
+      );
+
+      expect(result, compliantJpeg);
+      expect(compressCalls, 0);
+    });
+
+    test(
+      'progressively compresses from original until <= 900 KB and stops',
+      () async {
+        final oversizedSource = Uint8List(kMaxOcrImageBytes + 50000);
+        final recordedQualities = <int>[];
+
+        final result = await compressImageForOcrUpload(
+          'large.png',
+          readOriginalBytes: (_) async => oversizedSource,
+          runCompressionStep: (_, maxDim, quality) async {
+            recordedQualities.add(quality);
+            if (quality > 65) {
+              return Uint8List(kMaxOcrImageBytes + 100);
+            }
+            return Uint8List(400 * 1024);
+          },
+        );
+
+        expect(result.length, 400 * 1024);
+        expect(recordedQualities, [85, 75, 65]);
+      },
+    );
+
+    test(
+      'throws ImageSizeLimitException when photo stays over 900 KB',
+      () async {
+        final oversizedSource = Uint8List(kMaxOcrImageBytes + 50000);
+
+        await expectLater(
+          () => compressImageForOcrUpload(
+            'huge.jpg',
+            readOriginalBytes: (_) async => oversizedSource,
+            runCompressionStep: (_, _, _) async =>
+                Uint8List(kMaxOcrImageBytes + 1),
+          ),
+          throwsA(isA<ImageSizeLimitException>()),
+        );
+      },
+    );
+  });
+
+  group('ItemAiData OCR metadata', () {
+    test('parses optional OCR.space metadata compatibly', () {
+      final ai = ItemAiData.fromJson({
+        'isValidItem': true,
+        'category': 'bottle',
+        'colors': ['black'],
+        'features': ['matte'],
+        'description': 'Black water bottle.',
+        'ocrText': 'HydroFlask',
+        'containsId': false,
+        'ocrProvider': 'ocr_space',
+        'ocrStatus': 'success',
+        'ocrOutcomeCode': 'OCR_OK',
+      });
+
+      expect(ai.ocrProvider, 'ocr_space');
+      expect(ai.ocrStatus, 'success');
+      expect(ai.ocrOutcomeCode, 'OCR_OK');
     });
   });
 }
