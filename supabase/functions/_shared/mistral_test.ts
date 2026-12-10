@@ -5,28 +5,12 @@ import {
   buildMistralHeaders,
   createMistralEmbedding,
   EXPECTED_EMBEDDING_DIM,
-  extractOcrWithMistral,
   fetchMistralWithRetry,
   MistralError,
   normalizeMistralApiKey,
-  sanitizeOcrText,
   uint8ArrayToBase64,
   VisionAnalysisSchema,
 } from "./mistral.ts";
-
-Deno.test("sanitizeOcrText masks student ID and long digit sequences", () => {
-  const result = sanitizeOcrText("# Student ID\nRoll No: 2024001234\nDept: CSE");
-  assertEquals(result.containsId, true);
-  assertEquals(result.ocrText, "Student ID Roll No: ••••••••34 Dept: CSE");
-});
-
-Deno.test("sanitizeOcrText keeps non-ID text intact and trims to 500 chars", () => {
-  const longText = "HydroFlask Insulated ".repeat(40);
-  const result = sanitizeOcrText(`![img-0.jpeg](img-0.jpeg)\n${longText}`);
-  assertEquals(result.containsId, false);
-  assertEquals((result.ocrText ?? "").length <= 500, true);
-  assertEquals((result.ocrText ?? "").includes("img-0.jpeg"), false);
-});
 
 Deno.test("VisionAnalysisSchema caps description to 40 words and rejects invalid category", () => {
   const words50 = Array.from({ length: 50 }, (_, i) => `word${i}`).join(" ");
@@ -105,35 +89,6 @@ Deno.test("analyzeImageWithMistralVision repairs invalid JSON on second attempt"
   assertEquals(calls, 2);
   assertEquals(result.category, "wallet");
   assertEquals(result.brand, "Fossil");
-});
-
-Deno.test("extractOcrWithMistral retries transient 503 and returns masked OCR", async () => {
-  let calls = 0;
-  const mockFetch: typeof fetch = () => {
-    calls++;
-    if (calls < 3) {
-      return Promise.resolve(new Response("busy", { status: 503 }));
-    }
-    return Promise.resolve(
-      new Response(
-        JSON.stringify({
-          pages: [{ markdown: "University Card\nID: 9988776655" }],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-    );
-  };
-
-  const res = await extractOcrWithMistral(
-    "data:image/jpeg;base64,AAAA",
-    "test-key",
-    "mistral-ocr-latest",
-    { fetchImpl: mockFetch, sleepImpl: () => Promise.resolve(), baseDelayMs: 1 },
-  );
-
-  assertEquals(calls, 3);
-  assertEquals(res.containsId, true);
-  assertEquals(res.ocrText, "University Card ID: ••••••••55");
 });
 
 Deno.test("createMistralEmbedding validates exact 1024 vector dimension", async () => {
@@ -253,7 +208,7 @@ Deno.test("fetchMistralWithRetry distinguishes header TypeError from genuine net
   assertEquals(netErr.statusCode, 503);
 });
 
-Deno.test("Vision, OCR, and embedding requests all send trimmed Bearer Headers", async () => {
+Deno.test("Vision and embedding requests both send trimmed Bearer Headers", async () => {
   const seenHeaders: Array<{ url: string; auth: string | null; contentType: string | null }> = [];
   const validVec = Array.from({ length: EXPECTED_EMBEDDING_DIM }, () => 0.02);
 
@@ -287,11 +242,6 @@ Deno.test("Vision, OCR, and embedding requests all send trimmed Bearer Headers",
         ),
       );
     }
-    if (url.endsWith("/ocr")) {
-      return Promise.resolve(
-        new Response(JSON.stringify({ pages: [{ markdown: "Room 204" }] }), { status: 200 }),
-      );
-    }
     return Promise.resolve(
       new Response(JSON.stringify({ data: [{ embedding: validVec }] }), { status: 200 }),
     );
@@ -304,17 +254,11 @@ Deno.test("Vision, OCR, and embedding requests all send trimmed Bearer Headers",
     "mistral-small-latest",
     { fetchImpl: recordingFetch },
   );
-  await extractOcrWithMistral(
-    "data:image/jpeg;base64,AAAA",
-    dirtyKey,
-    "mistral-ocr-latest",
-    { fetchImpl: recordingFetch },
-  );
   await createMistralEmbedding("keys silver", dirtyKey, "mistral-embed", {
     fetchImpl: recordingFetch,
   });
 
-  assertEquals(seenHeaders.length, 3);
+  assertEquals(seenHeaders.length, 2);
   for (const entry of seenHeaders) {
     assertEquals(entry.auth, "Bearer test-key");
     assertEquals(entry.contentType, "application/json");

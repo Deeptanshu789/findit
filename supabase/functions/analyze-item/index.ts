@@ -6,17 +6,20 @@ import {
   buildEmbeddingText,
   createMistralEmbedding,
   DEFAULT_EMBED_MODEL,
-  DEFAULT_OCR_MODEL,
   DEFAULT_VISION_MODEL,
   detectImageMimeType,
-  extractOcrWithMistral,
   MistralError,
   normalizeMistralApiKey,
   type StoredAiOutput,
   uint8ArrayToBase64,
 } from "../_shared/mistral.ts";
-
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+import {
+  extractOcrWithOcrSpace,
+  normalizeOcrSpaceApiKey,
+  OCR_SPACE_MAX_IMAGE_BYTES,
+  OcrSpaceError,
+  shouldSkipItemAnalysis,
+} from "../_shared/ocr_space.ts";
 
 const RequestSchema = z.object({
   itemId: z.string().uuid("itemId must be a valid UUID"),
@@ -52,6 +55,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const supabaseAnonKey = (Deno.env.get("SUPABASE_ANON_KEY") ?? "").trim();
   const supabaseServiceKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();
   const mistralApiKeyRaw = Deno.env.get("MISTRAL_API_KEY") ?? "";
+  const ocrSpaceApiKeyRaw = Deno.env.get("OCR_SPACE_API_KEY") ?? "";
 
   if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceKey) {
     return jsonResponse(
@@ -68,6 +72,22 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const message = err instanceof MistralError ? err.message : "MISTRAL_API_KEY is invalid.";
     logError({
       event: "analyze_item_config_invalid",
+      errorCode,
+      detail: message,
+    });
+    return jsonResponse({ errorCode, message }, 500);
+  }
+
+  let ocrSpaceApiKey: string;
+  try {
+    ocrSpaceApiKey = normalizeOcrSpaceApiKey(ocrSpaceApiKeyRaw);
+  } catch (err) {
+    const errorCode = err instanceof OcrSpaceError ? err.errorCode : "OCR_SPACE_NOT_CONFIGURED";
+    const message = err instanceof OcrSpaceError
+      ? err.message
+      : "OCR_SPACE_API_KEY is missing or invalid.";
+    logError({
+      event: "analyze_item_ocr_config_invalid",
       errorCode,
       detail: message,
     });
@@ -147,7 +167,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   // Idempotent short-circuit for already processed items; allow 'processing' or retrying 'failed'.
-  if (item.status !== "processing" && item.status !== "failed") {
+  if (shouldSkipItemAnalysis(item.status)) {
     logInfo({
       event: "analyze_item_idempotent_skip",
       itemId,
@@ -185,11 +205,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     const imageBytes = new Uint8Array(await imageBlob.arrayBuffer());
-    if (imageBytes.byteLength === 0 || imageBytes.byteLength > MAX_IMAGE_BYTES) {
-      throw new MistralError(
-        "IMAGE_SIZE_INVALID",
-        `Image size ${imageBytes.byteLength} bytes exceeds limit.`,
+    if (imageBytes.byteLength === 0) {
+      throw new OcrSpaceError(
+        "OCR_SPACE_PROCESSING_FAILED",
+        "Downloaded item image is empty.",
         400,
+      );
+    }
+    if (imageBytes.byteLength > OCR_SPACE_MAX_IMAGE_BYTES) {
+      throw new OcrSpaceError(
+        "OCR_IMAGE_TOO_LARGE",
+        `Image size ${imageBytes.byteLength} bytes exceeds the 900 KB OCR limit.`,
+        413,
       );
     }
 
@@ -198,18 +225,23 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     const visionModel = (Deno.env.get("MISTRAL_VISION_MODEL") ?? "").trim() ||
       DEFAULT_VISION_MODEL;
-    const ocrModel = (Deno.env.get("MISTRAL_OCR_MODEL") ?? "").trim() || DEFAULT_OCR_MODEL;
     const embedModel = (Deno.env.get("MISTRAL_EMBED_MODEL") ?? "").trim() || DEFAULT_EMBED_MODEL;
 
     const [vision, ocr] = await Promise.all([
       analyzeImageWithMistralVision(dataUrl, mistralApiKey, visionModel),
-      extractOcrWithMistral(dataUrl, mistralApiKey, ocrModel),
+      extractOcrWithOcrSpace(imageBytes, mimeType, ocrSpaceApiKey, {
+        filename: item.image_path.split("/").pop(),
+      }),
     ]);
 
     const storedAi: StoredAiOutput = {
       ...vision,
       ocrText: ocr.ocrText,
       containsId: ocr.containsId,
+      ocrProvider: ocr.provider,
+      ocrEngine: ocr.engine,
+      ocrStatus: ocr.ocrStatus,
+      ocrOutcomeCode: ocr.outcomeCode,
     };
 
     if (!vision.isValidItem) {
@@ -288,6 +320,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
       status: "active",
       category: storedAi.category,
       containsId: storedAi.containsId,
+      ocrProvider: storedAi.ocrProvider,
+      ocrStatus: storedAi.ocrStatus,
       durationMs: Date.now() - startedAt,
     });
 
@@ -298,8 +332,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ai: storedAi,
     });
   } catch (err) {
-    const errorCode = err instanceof MistralError ? err.errorCode : "ANALYZE_UNEXPECTED_ERROR";
-    const statusCode = err instanceof MistralError ? err.statusCode : 500;
+    const errorCode = err instanceof MistralError || err instanceof OcrSpaceError
+      ? err.errorCode
+      : "ANALYZE_UNEXPECTED_ERROR";
+    const statusCode = err instanceof MistralError || err instanceof OcrSpaceError
+      ? err.statusCode
+      : 500;
     const message = err instanceof Error ? err.message : "Unexpected error";
 
     await serviceClient

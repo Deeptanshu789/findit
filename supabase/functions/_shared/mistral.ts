@@ -2,7 +2,6 @@ import { z } from "npm:zod@3.25.76";
 
 export const EXPECTED_EMBEDDING_DIM = 1024;
 export const DEFAULT_VISION_MODEL = "mistral-small-latest";
-export const DEFAULT_OCR_MODEL = "mistral-ocr-latest";
 export const DEFAULT_EMBED_MODEL = "mistral-embed";
 
 export const ITEM_CATEGORIES = [
@@ -38,6 +37,10 @@ export type VisionAnalysis = z.infer<typeof VisionAnalysisSchema>;
 export interface StoredAiOutput extends VisionAnalysis {
   ocrText: string | null;
   containsId: boolean;
+  ocrProvider?: "ocr_space";
+  ocrEngine?: 2;
+  ocrStatus?: "success" | "partial" | "empty";
+  ocrOutcomeCode?: "OCR_OK" | "OCR_PARTIAL" | "OCR_EMPTY_RESULT";
 }
 
 export class MistralError extends Error {
@@ -73,51 +76,6 @@ export function detectImageMimeType(path: string, blobType?: string): string {
   if (lower.endsWith(".png")) return "image/png";
   if (lower.endsWith(".webp")) return "image/webp";
   return "image/jpeg";
-}
-
-const ID_KEYWORD_REGEX =
-  /\b(student\s*id|id\s*no\.?|roll\s*no\.?|reg(istration)?\s*no\.?|matric|enrollment|campus\s*id|dob|date\s*of\s*birth|ssn)\b/i;
-
-/**
- * Normalizes OCR markdown output, detects student-ID or long numeric sequences,
- * masks all digits except the last two in sensitive digit sequences, and trims
- * to at most 500 characters.
- */
-export function sanitizeOcrText(rawMarkdown: string): {
-  ocrText: string | null;
-  containsId: boolean;
-} {
-  const withoutImages = rawMarkdown
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-    .replace(/\[tbl-\d+\.html\]\([^)]*\)/g, " ")
-    .replace(/[#*_`>|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  if (!withoutImages) {
-    return { ocrText: null, containsId: false };
-  }
-
-  const hasLongDigits = /\d{4,}/.test(withoutImages);
-  const hasIdKeyword = ID_KEYWORD_REGEX.test(withoutImages);
-  const containsId = hasLongDigits || hasIdKeyword;
-
-  let safeText = withoutImages;
-  if (containsId) {
-    safeText = safeText.replace(/\d{4,}/g, (digits) => {
-      const hidden = "•".repeat(digits.length - 2);
-      return `${hidden}${digits.slice(-2)}`;
-    });
-  }
-
-  if (safeText.length > 500) {
-    safeText = safeText.slice(0, 500).trimEnd();
-  }
-
-  return {
-    ocrText: safeText.length > 0 ? safeText : null,
-    containsId,
-  };
 }
 
 export function extractJsonString(rawContent: unknown): string {
@@ -373,35 +331,6 @@ export async function analyzeImageWithMistralVision(
       );
     }
   }
-}
-
-export async function extractOcrWithMistral(
-  dataUrl: string,
-  apiKey: string,
-  model: string = DEFAULT_OCR_MODEL,
-  opts: FetchRetryOptions = {},
-): Promise<{ ocrText: string | null; containsId: boolean }> {
-  const res = await fetchMistralWithRetry(
-    "https://api.mistral.ai/v1/ocr",
-    apiKey,
-    {
-      model,
-      document: {
-        type: "image_url",
-        image_url: dataUrl,
-      },
-    },
-    "MISTRAL_OCR",
-    opts,
-  );
-
-  const json = await res.json();
-  const pages = Array.isArray(json?.pages) ? json.pages : [];
-  const combinedMarkdown = pages
-    .map((p: { markdown?: unknown }) => (typeof p?.markdown === "string" ? p.markdown : ""))
-    .join("\n");
-
-  return sanitizeOcrText(combinedMarkdown);
 }
 
 export async function createMistralEmbedding(
