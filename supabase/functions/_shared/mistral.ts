@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "npm:zod@3.25.76";
 
 export const EXPECTED_EMBEDDING_DIM = 1024;
 export const DEFAULT_VISION_MODEL = "mistral-small-latest";

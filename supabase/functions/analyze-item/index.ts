@@ -1,5 +1,5 @@
-import { createClient } from "@supabase/supabase-js";
-import { z } from "zod";
+import { createClient } from "npm:@supabase/supabase-js@2.120.0";
+import { z } from "npm:zod@3.25.76";
 import { logError, logInfo } from "../_shared/logger.ts";
 import {
   analyzeImageWithMistralVision,
