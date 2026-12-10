@@ -11,6 +11,7 @@ import {
   detectImageMimeType,
   extractOcrWithMistral,
   MistralError,
+  normalizeMistralApiKey,
   type StoredAiOutput,
   uint8ArrayToBase64,
 } from "../_shared/mistral.ts";
@@ -47,10 +48,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const startedAt = Date.now();
-  const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-  const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-  const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  const mistralApiKey = Deno.env.get("MISTRAL_API_KEY") ?? "";
+  const supabaseUrl = (Deno.env.get("SUPABASE_URL") ?? "").trim();
+  const supabaseAnonKey = (Deno.env.get("SUPABASE_ANON_KEY") ?? "").trim();
+  const supabaseServiceKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();
+  const mistralApiKeyRaw = Deno.env.get("MISTRAL_API_KEY") ?? "";
 
   if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceKey) {
     return jsonResponse(
@@ -58,15 +59,23 @@ Deno.serve(async (req: Request): Promise<Response> => {
       500,
     );
   }
-  if (!mistralApiKey) {
-    return jsonResponse(
-      { errorCode: "MISSING_MISTRAL_KEY", message: "MISTRAL_API_KEY is not configured." },
-      500,
-    );
+
+  let mistralApiKey: string;
+  try {
+    mistralApiKey = normalizeMistralApiKey(mistralApiKeyRaw);
+  } catch (err) {
+    const errorCode = err instanceof MistralError ? err.errorCode : "INVALID_MISTRAL_KEY";
+    const message = err instanceof MistralError ? err.message : "MISTRAL_API_KEY is invalid.";
+    logError({
+      event: "analyze_item_config_invalid",
+      errorCode,
+      detail: message,
+    });
+    return jsonResponse({ errorCode, message }, 500);
   }
 
-  const authHeader = req.headers.get("Authorization") ?? "";
-  if (!authHeader.startsWith("Bearer ")) {
+  const authHeader = (req.headers.get("Authorization") ?? "").trim();
+  if (!/^Bearer\s+\S+$/i.test(authHeader)) {
     return jsonResponse({ errorCode: "UNAUTHORIZED", message: "Missing bearer token." }, 401);
   }
 
@@ -90,9 +99,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const { itemId } = parsedReq.data;
 
-  const token = authHeader.slice("Bearer ".length).trim();
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) {
+      return jsonResponse({ errorCode: "UNAUTHORIZED", message: "Malformed bearer token." }, 401);
+    }
+  }
+
   const userClient = createClient(supabaseUrl, supabaseAnonKey, {
-    global: { headers: { Authorization: authHeader } },
+    global: { headers: { Authorization: `Bearer ${token}` } },
   });
   const { data: authData, error: authError } = await userClient.auth.getUser(token);
   if (authError || !authData?.user) {
@@ -180,9 +196,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const mimeType = detectImageMimeType(item.image_path, imageBlob.type);
     const dataUrl = `data:${mimeType};base64,${uint8ArrayToBase64(imageBytes)}`;
 
-    const visionModel = Deno.env.get("MISTRAL_VISION_MODEL") ?? DEFAULT_VISION_MODEL;
-    const ocrModel = Deno.env.get("MISTRAL_OCR_MODEL") ?? DEFAULT_OCR_MODEL;
-    const embedModel = Deno.env.get("MISTRAL_EMBED_MODEL") ?? DEFAULT_EMBED_MODEL;
+    const visionModel = (Deno.env.get("MISTRAL_VISION_MODEL") ?? "").trim() ||
+      DEFAULT_VISION_MODEL;
+    const ocrModel = (Deno.env.get("MISTRAL_OCR_MODEL") ?? "").trim() || DEFAULT_OCR_MODEL;
+    const embedModel = (Deno.env.get("MISTRAL_EMBED_MODEL") ?? "").trim() || DEFAULT_EMBED_MODEL;
 
     const [vision, ocr] = await Promise.all([
       analyzeImageWithMistralVision(dataUrl, mistralApiKey, visionModel),

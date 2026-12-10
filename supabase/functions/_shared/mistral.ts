@@ -168,6 +168,56 @@ export function buildEmbeddingText(ai: StoredAiOutput): string {
   return parts.filter(Boolean).join(" | ");
 }
 
+/**
+ * Normalizes and validates a Mistral API key read from environment secrets.
+ * Trims accidental leading/trailing whitespace/newlines, rejects empty keys,
+ * and rejects internal whitespace, control characters, or non-ASCII bytes that
+ * would cause Fetch Header construction to fail.
+ */
+export function normalizeMistralApiKey(rawKey: string): string {
+  if (typeof rawKey !== "string") {
+    throw new MistralError("MISSING_MISTRAL_KEY", "MISTRAL_API_KEY is missing.", 500);
+  }
+
+  const trimmed = rawKey.trim();
+  if (trimmed.length === 0) {
+    throw new MistralError("MISSING_MISTRAL_KEY", "MISTRAL_API_KEY is missing or empty.", 500);
+  }
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) {
+      throw new MistralError(
+        "INVALID_MISTRAL_KEY",
+        "MISTRAL_API_KEY contains invalid control characters, whitespace, or non-ASCII characters.",
+        500,
+      );
+    }
+  }
+
+  return trimmed;
+}
+
+/**
+ * Constructs and validates HTTP headers for Mistral API requests before
+ * invoking fetch, ensuring header issues are never misclassified as network errors.
+ */
+export function buildMistralHeaders(rawKey: string): Headers {
+  const apiKey = normalizeMistralApiKey(rawKey);
+  try {
+    const headers = new Headers();
+    headers.set("Content-Type", "application/json");
+    headers.set("Authorization", `Bearer ${apiKey}`);
+    return headers;
+  } catch {
+    throw new MistralError(
+      "INVALID_MISTRAL_HEADER",
+      "Failed to construct valid HTTP headers for Mistral request.",
+      500,
+    );
+  }
+}
+
 export interface FetchRetryOptions {
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
@@ -176,6 +226,9 @@ export interface FetchRetryOptions {
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const HEADER_OR_REQUEST_CONFIG_ERROR_REGEX =
+  /failed to parse header|invalid header|bytestring|invalid url|malformed url/i;
 
 export async function fetchMistralWithRetry(
   url: string,
@@ -189,6 +242,9 @@ export async function fetchMistralWithRetry(
   const maxAttempts = opts.maxAttempts ?? 4; // 1 initial + up to 3 transient retries
   const baseDelayMs = opts.baseDelayMs ?? 400;
 
+  // Validate API key and construct Headers before entering retry loop.
+  const headers = buildMistralHeaders(apiKey);
+
   let lastStatus = 502;
   let lastMessage = "Unknown Mistral error";
 
@@ -196,10 +252,7 @@ export async function fetchMistralWithRetry(
     try {
       const response = await fetchFn(url, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${apiKey}`,
-        },
+        headers,
         body: JSON.stringify(payload),
       });
 
@@ -222,7 +275,15 @@ export async function fetchMistralWithRetry(
       if (err instanceof MistralError) {
         throw err;
       }
-      lastMessage = err instanceof Error ? err.message : String(err);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      if (err instanceof TypeError && HEADER_OR_REQUEST_CONFIG_ERROR_REGEX.test(rawMessage)) {
+        throw new MistralError(
+          `${errorPrefix}_INVALID_REQUEST`,
+          "Mistral request rejected due to invalid header or URL configuration.",
+          500,
+        );
+      }
+      lastMessage = rawMessage;
       if (attempt === maxAttempts) {
         throw new MistralError(`${errorPrefix}_NETWORK`, lastMessage, 503);
       }
