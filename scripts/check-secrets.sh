@@ -26,7 +26,7 @@ if [[ ${#FILES[@]} -eq 0 ]]; then
   exit 0
 fi
 
-FORBIDDEN_NAME_REGEX='(^|/)\.env(\.[^/]+)?$|(^|/)google-services\.json$|(^|/)GoogleService-Info\.plist$|service[-_]?account.*\.json$|serviceAccount.*\.json$|firebase-adminsdk.*\.json$|(^|/)credentials\.json$|client_secret.*\.json$|\.(pem|key|p12|pfx|jks|keystore)$|(^|/)(local|keystore|signing|secrets)\.properties$'
+FORBIDDEN_NAME_REGEX='(^|/)\.env(\.[^/]+)?$|(^|/)google-services\.json$|(^|/)GoogleService-Info\.plist$|service[-_]?account.*\.json$|serviceAccount.*\.json$|firebase-adminsdk.*\.json$|(^|/)credentials\.json$|client_secret.*\.json$|\.(pem|key|p12|pfx|jks|keystore)$|(^|/)(local|keystore|signing|secrets)\.properties$|(^|/)app_config\.json$|\.local\.json$'
 ALLOWED_NAME_REGEX='(^|/)\.env\.(example|template)$'
 
 SECRET_CONTENT_PATTERNS=(
