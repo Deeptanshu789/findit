@@ -1,33 +1,35 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/models/item_model.dart';
 import '../../core/supabase/supabase_providers.dart';
+import '../../core/utils/image_compression.dart';
 import '../feed/feed_providers.dart';
 import '../profile/profile_providers.dart';
 
 typedef ImageCompressor = Future<Uint8List> Function(String filePath);
 
 final imageCompressorProvider = Provider<ImageCompressor>((ref) {
-  return (String filePath) async {
-    final compressed = await FlutterImageCompress.compressWithFile(
-      filePath,
-      minWidth: 1280,
-      minHeight: 1280,
-      quality: 80,
-      format: CompressFormat.jpeg,
-    );
-    if (compressed == null || compressed.isEmpty) {
-      throw Exception('Image compression returned empty bytes.');
-    }
-    return compressed;
-  };
+  return (String filePath) => compressImageForOcrUpload(filePath);
 });
+
+class OcrPrivacyConsentNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void acknowledge() {
+    state = true;
+  }
+}
+
+final ocrPrivacyConsentProvider =
+    NotifierProvider<OcrPrivacyConsentNotifier, bool>(
+      OcrPrivacyConsentNotifier.new,
+    );
 
 enum PostStage {
   idle,
@@ -83,7 +85,7 @@ final postControllerProvider = NotifierProvider<PostController, PostFlowState>(
 
 class PostController extends Notifier<PostFlowState> {
   static const _uuid = Uuid();
-  static const int _maxUploadBytes = 5 * 1024 * 1024;
+  static const int _maxUploadBytes = kMaxOcrImageBytes;
   StreamSubscription<List<Map<String, dynamic>>>? _itemSubscription;
 
   @override
@@ -130,8 +132,8 @@ class PostController extends Notifier<PostFlowState> {
       final compress = ref.read(imageCompressorProvider);
       final bytes = await compress(imagePathOnDevice);
       if (bytes.length > _maxUploadBytes) {
-        throw Exception(
-          'Compressed image exceeds the 5 MB limit. Please choose another photo.',
+        throw const ImageSizeLimitException(
+          'Compressed photo exceeds the 900 KB OCR limit. Please crop closer or pick another photo.',
         );
       }
 
@@ -298,7 +300,7 @@ class PostController extends Notifier<PostFlowState> {
       item: updated,
       invocationFailed: false,
       errorMessage: updated.status == ItemStatus.failed
-          ? 'AI analysis failed (${updated.errorCode ?? 'UNKNOWN_ERROR'}). You can retry.'
+          ? _formatFailureMessage(updated.errorCode)
           : null,
       clearError: updated.status != ItemStatus.failed,
     );
@@ -307,6 +309,24 @@ class PostController extends Notifier<PostFlowState> {
       ref.invalidate(feedItemsProvider);
       ref.invalidate(myItemsProvider);
       ref.invalidate(impactCountersProvider);
+    }
+  }
+
+  String _formatFailureMessage(String? errorCode) {
+    switch (errorCode) {
+      case 'OCR_IMAGE_TOO_LARGE':
+        return 'Photo exceeds the 900 KB OCR size limit. Please attach a smaller or cropped photo.';
+      case 'OCR_SPACE_QUOTA_EXCEEDED':
+        return 'Daily/monthly OCR limit reached. Please try again later.';
+      case 'OCR_SPACE_RATE_LIMITED':
+      case 'OCR_SPACE_TIMEOUT':
+      case 'OCR_SPACE_NETWORK':
+        return 'OCR service is temporarily busy ($errorCode). Tap Retry AI Analysis.';
+      case 'OCR_SPACE_NOT_CONFIGURED':
+      case 'OCR_SPACE_INVALID_KEY':
+        return 'OCR service configuration error ($errorCode). Contact support.';
+      default:
+        return 'AI analysis failed (${errorCode ?? 'UNKNOWN_ERROR'}). You can retry.';
     }
   }
 }

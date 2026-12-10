@@ -44,6 +44,9 @@ class ItemAiData {
     required this.description,
     this.ocrText,
     this.containsId = false,
+    this.ocrProvider,
+    this.ocrStatus,
+    this.ocrOutcomeCode,
   });
 
   final bool isValidItem;
@@ -54,6 +57,9 @@ class ItemAiData {
   final String description;
   final String? ocrText;
   final bool containsId;
+  final String? ocrProvider;
+  final String? ocrStatus;
+  final String? ocrOutcomeCode;
 
   factory ItemAiData.fromJson(Map<String, dynamic> json) {
     return ItemAiData(
@@ -75,6 +81,16 @@ class ItemAiData {
           ? null
           : (json['ocrText'] as String?),
       containsId: json['containsId'] as bool? ?? false,
+      ocrProvider: (json['ocrProvider'] as String?)?.trim().isEmpty == true
+          ? null
+          : (json['ocrProvider'] as String?),
+      ocrStatus: (json['ocrStatus'] as String?)?.trim().isEmpty == true
+          ? null
+          : (json['ocrStatus'] as String?),
+      ocrOutcomeCode:
+          (json['ocrOutcomeCode'] as String?)?.trim().isEmpty == true
+          ? null
+          : (json['ocrOutcomeCode'] as String?),
     );
   }
 }
