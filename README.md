@@ -16,7 +16,7 @@ FindIt is an Android-first campus Lost & Found application built with Flutter, S
 | --- | --- | --- | --- | --- |
 | **Visual Labels & Colors** | Google ML Kit Image Labeling + local RGBA color classifier | On-device (Android) | None | Free, offline; bundled model increases APK size; detects general labels (e.g. `Bottle`, `Backpack`), **not** brand names or specific product models |
 | **Text Recognition (OCR)** | OCR.space Engine 2 (`OCREngine=2`) | Server-side (`analyze-item` Edge Function) | `OCR_SPACE_API_KEY` (server-only) | Free tier: 25,000 req/month, 500 req/day per IP, 1 MB raw limit (app enforces 900 KB ceiling) |
-| **Candidate Matching** | Postgres FTS (`tsvector`) + `pg_trgm` + TS scoring | Postgres RPC (`find_candidates`) + Edge | Service role only | Free, lexical/attribute matching (not semantic vector embeddings) |
+| **Candidate Matching** | Postgres FTS (`tsvector`) + `pg_trgm` + TS scoring | Postgres trigger (`pg_net`) + `match-item` Edge Function + `pg_cron` retry | Vault (`project_url`, `service_role_key`) | Free, lexical/attribute ranking (`MATCH_SCORE_THRESHOLD=0.55`, not semantic vector embeddings or calibrated probability) |
 
 > **Legacy Vector Schema Note:** The earlier `public.item_vectors` table and `pgvector` HNSW index from migration `20261210233500` remain in schema history as deprecated/unused so previously applied migrations stay immutable. Active matching uses `public.items.search_text` / `search_tsv` via `find_candidates`.
 
@@ -62,15 +62,37 @@ Verify secret names (without printing values):
 npx supabase secrets list --remote=jvlkeqlnumyynsdggoxs
 ```
 
+### 3. Step 5 Matching Engine Vault & Edge Function Configuration
+
+1. **Store Supabase Vault Secrets (Required in Remote SQL Editor before/when activating `20261211040000`)**:
+
+   ```sql
+   select vault.create_secret('https://jvlkeqlnumyynsdggoxs.supabase.co', 'project_url');
+   select vault.create_secret('<YOUR_SUPABASE_SERVICE_ROLE_OR_SECRET_KEY>', 'service_role_key');
+   ```
+
+   Never hardcode URLs or keys in migration files. `enqueue_item_matching` reads `project_url` and `service_role_key` from `vault.decrypted_secrets` at trigger execution time.
+
+2. **Optional Threshold Secret (`MATCH_SCORE_THRESHOLD`)**:
+   Defaults to `0.55` (configurable in `[0.05, 0.99]`).
+
+   ```bash
+   npx supabase secrets set MATCH_SCORE_THRESHOLD=0.55 --remote=jvlkeqlnumyynsdggoxs
+   ```
+
+3. **Edge Function Deployment Notes (When Approved)**:
+   - `analyze-item` now stops at `status = 'analyzed'` so the database `AFTER UPDATE OF status` trigger (`trg_items_enqueue_matching`) invokes `match-item` asynchronously via `pg_net`; `match-item` transitions the item to `status = 'active'` only after matching completes. Redeploy both `analyze-item` and `match-item`.
+   - `match-item` validates `apikey` / `Authorization: Bearer` against `SUPABASE_SERVICE_ROLE_KEY` (or `MATCH_ITEM_INTERNAL_SECRET`) via constant-time comparison, OR authenticates an owner user JWT (`item.owner_id === user.id`) for manual retries. If `service_role_key` in Vault uses a non-JWT `sb_secret_...` key, deploy `match-item` with `--no-verify-jwt` and set `MATCH_ITEM_INTERNAL_SECRET` if needed while keeping handler-level auth active.
+
 ## Verification Commands
 
 ```bash
 # Edge Function checks & unit tests (Deno 2.1.4)
 docker run --rm --user "$(id -u):$(id -g)" -e DENO_DIR=/tmp/deno-cache \
   -v "$PWD:/workspace" -w /workspace/supabase/functions denoland/deno:2.1.4 \
-  sh -c "deno fmt --check && deno lint && deno check analyze-item/index.ts _shared/item_metadata.ts _shared/ocr_space.ts _shared/scoring.ts _shared/logger.ts _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts && deno test _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts"
+  sh -c "deno fmt --check && deno lint && deno check analyze-item/index.ts match-item/index.ts _shared/item_metadata.ts _shared/ocr_space.ts _shared/scoring.ts _shared/matching.ts _shared/logger.ts _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts _shared/matching_test.ts && deno test --allow-env _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts _shared/matching_test.ts"
 
-# Local Postgres migrations + pgTAP RLS & FTS/pg_trgm tests
+# Local Postgres migrations + pgTAP RLS, FTS/pg_trgm, and matching trigger tests
 npx supabase db reset && npx supabase test db
 
 # Flutter formatting, static analysis, tests, and Android debug build
