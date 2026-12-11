@@ -104,10 +104,114 @@ jobs:
           echo "ERROR: NDK installation failed after three attempts."
           exit 1
 
+      - name: Configure CI Gradle Maven Central mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mirror_base="https://maven-central.storage-download.googleapis.com/maven2"
+          preflight_artifacts=(
+            "org/jetbrains/kotlin/kotlin-gradle-plugins-bom/2.2.20/kotlin-gradle-plugins-bom-2.2.20.pom"
+            "org/jetbrains/kotlin/kotlin-stdlib/2.3.20/kotlin-stdlib-2.3.20.pom"
+          )
+
+          for artifact in "${preflight_artifacts[@]}"; do
+            http_code="$(
+              curl -fsSLI --retry 3 --retry-delay 2 --max-time 15 \
+                -o /dev/null -w '%{http_code}' \
+                "$mirror_base/$artifact"
+            )"
+            if [[ "$http_code" != "200" ]]; then
+              echo "ERROR: Google Maven Central mirror preflight failed ($http_code) for $artifact"
+              exit 1
+            fi
+            echo "Mirror preflight OK (HTTP $http_code): $artifact"
+          done
+
+          mkdir -p "$HOME/.gradle/init.d"
+          cat <<'EOF' > "$HOME/.gradle/init.d/maven-central-mirror.gradle"
+          import org.gradle.api.artifacts.dsl.RepositoryHandler
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          import org.gradle.api.initialization.resolve.RepositoriesMode
+
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def mirrorNormalized = mirrorUrl.replaceAll('/+$', '')
+          def failOnProjectReposBuilds = Collections.newSetFromMap(new IdentityHashMap())
+          def loggedActivation = false
+
+          def ensureMirrorFirst = { RepositoryHandler repos ->
+              if (repos == null) return
+              def existing = repos.find { repo ->
+                  repo instanceof MavenArtifactRepository &&
+                      repo.url != null &&
+                      repo.url.toString().replaceAll('/+$', '') == mirrorNormalized
+              }
+              if (existing != null) {
+                  if (repos.indexOf(existing) != 0) {
+                      repos.remove(existing)
+                      repos.add(0, existing)
+                  }
+              } else {
+                  def created = repos.maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = uri(mirrorUrl)
+                  }
+                  repos.remove(created)
+                  repos.add(0, created)
+              }
+          }
+
+          gradle.beforeSettings { settings ->
+              if (!loggedActivation) {
+                  loggedActivation = true
+                  println("[CI Gradle Mirror] Active: Google Maven Central mirror ($mirrorUrl) prepended before existing repositories.")
+              }
+              ensureMirrorFirst(settings.pluginManagement.repositories)
+          }
+
+          gradle.settingsEvaluated { settings ->
+              if (settings.pluginManagement.repositories.size() <= 1) {
+                  settings.pluginManagement.repositories.gradlePluginPortal()
+              }
+              ensureMirrorFirst(settings.pluginManagement.repositories)
+
+              def drm = settings.dependencyResolutionManagement
+              if (drm.repositoriesMode.get() == RepositoriesMode.FAIL_ON_PROJECT_REPOS) {
+                  failOnProjectReposBuilds.add(settings.gradle)
+              }
+              if (!drm.repositories.isEmpty()) {
+                  ensureMirrorFirst(drm.repositories)
+              }
+          }
+
+          gradle.beforeProject { project ->
+              ensureMirrorFirst(project.buildscript.repositories)
+              if (!failOnProjectReposBuilds.contains(project.gradle)) {
+                  ensureMirrorFirst(project.repositories)
+              }
+          }
+
+          gradle.afterProject { project ->
+              ensureMirrorFirst(project.buildscript.repositories)
+              if (!failOnProjectReposBuilds.contains(project.gradle)) {
+                  ensureMirrorFirst(project.repositories)
+              }
+          }
+          EOF
+
+          echo "CI Gradle Maven Central mirror configuration is active."
+
       - name: Build Android debug APK
         shell: bash
         run: |
           set -uo pipefail
+
+          init_script="$HOME/.gradle/init.d/maven-central-mirror.gradle"
+          if [[ ! -s "$init_script" ]]; then
+            echo "ERROR: CI Gradle Maven Central mirror init script is missing."
+            exit 1
+          fi
+          echo "Using CI Gradle Maven Central mirror init script before Android debug build."
 
           for attempt in 1 2 3; do
             log_file="$RUNNER_TEMP/android-build-attempt-$attempt.log"
