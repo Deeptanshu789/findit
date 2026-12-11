@@ -105,10 +105,39 @@ jobs:
           exit 1
 
       - name: Build Android debug APK
+        shell: bash
         run: |
-          flutter build apk --debug \
-            --dart-define=SUPABASE_URL=http://127.0.0.1:54321 \
-            --dart-define=SUPABASE_ANON_KEY=ci-only-placeholder
+          set -uo pipefail
+
+          for attempt in 1 2 3; do
+            log_file="$RUNNER_TEMP/android-build-attempt-$attempt.log"
+
+            echo "Android build attempt $attempt/3"
+
+            if flutter build apk --debug \
+              --dart-define=SUPABASE_URL=http://127.0.0.1:54321 \
+              --dart-define=SUPABASE_ANON_KEY=ci-only-placeholder \
+              2>&1 | tee "$log_file"; then
+              echo "Android debug APK built successfully."
+              exit 0
+            fi
+
+            if ! grep -Eqi \
+              '429|too many requests|premature eof|timed out|temporary failure|could not (get|head)' \
+              "$log_file"; then
+              echo "Non-transient Android build failure. Not retrying."
+              exit 1
+            fi
+
+            if [[ "$attempt" -lt 3 ]]; then
+              delay=$((30 * attempt))
+              echo "Temporary repository/download error. Retrying in $delay seconds."
+              sleep "$delay"
+            fi
+          done
+
+          echo "Android build failed after three attempts."
+          exit 1
 
   supabase:
     name: Supabase and Deno
