@@ -1,0 +1,180 @@
+name: FindIt CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: findit-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flutter:
+    name: Flutter and Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+          cache-dependency-path: |
+            app/android/gradle/wrapper/gradle-wrapper.properties
+            app/android/settings.gradle.kts
+            app/android/build.gradle.kts
+            app/android/app/build.gradle.kts
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.2'
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Check Dart formatting
+        run: dart format --output=none --set-exit-if-changed lib test
+
+      - name: Analyze Flutter application
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Build Android debug APK
+        run: |
+          flutter build apk --debug \
+            --dart-define=SUPABASE_URL=http://127.0.0.1:54321 \
+            --dart-define=SUPABASE_ANON_KEY=ci-only-placeholder
+
+  supabase:
+    name: Supabase and Deno
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: '2.9.9'
+          cache: true
+
+      - name: Set up Supabase CLI
+        uses: supabase/setup-cli@v3
+        with:
+          version: '3.6.0'
+
+      - name: Prepare empty CI seed
+        run: touch supabase/seed.sql
+
+      - name: Start local Supabase
+        shell: bash
+        run: |
+          if ! supabase start > "$RUNNER_TEMP/supabase-start.log" 2>&1; then
+            echo "Local Supabase failed to start. Sanitized logs:"
+            grep -viE \
+              'anon[_ -]?key|service[_ -]?role[_ -]?key|publishable[_ -]?key|secret[_ -]?key|jwt[_ -]?secret|postgres[_ -]?password' \
+              "$RUNNER_TEMP/supabase-start.log" | tail -100 || true
+            exit 1
+          fi
+
+      - name: Apply database migrations without seed data
+        run: supabase db reset --no-seed
+
+      - name: Check Deno formatting
+        run: deno fmt --check supabase/functions
+
+      - name: Check Deno lint
+        run: deno lint supabase/functions
+
+      - name: Type-check Edge Functions
+        run: |
+          deno check \
+            supabase/functions/analyze-item/index.ts \
+            supabase/functions/match-item/index.ts
+
+      - name: Run Deno unit and local integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Obtain only ephemeral credentials from the local Supabase stack.
+          eval "$(supabase status -o env)"
+
+          api_url="${SUPABASE_URL:-${API_URL:-}}"
+          db_url="${SUPABASE_DB_URL:-${DB_URL:-}}"
+          publishable_key="${SUPABASE_PUBLISHABLE_KEY:-${PUBLISHABLE_KEY:-}}"
+          secret_key="${SUPABASE_SECRET_KEY:-${SECRET_KEY:-}}"
+
+          if [[ -z "$api_url" || -z "$db_url" ||
+                -z "$publishable_key" || -z "$secret_key" ]]; then
+            echo "ERROR: Local Supabase test configuration is incomplete."
+            exit 1
+          fi
+
+          # Refuse to run integration tests against a hosted database.
+          case "$api_url" in
+            http://127.0.0.1:54321*) ;;
+            *)
+              echo "ERROR: Supabase API URL is not local."
+              exit 1
+              ;;
+          esac
+
+          case "$db_url" in
+            *127.0.0.1:54322*|*localhost:54322*) ;;
+            *)
+              echo "ERROR: PostgreSQL URL is not local."
+              exit 1
+              ;;
+          esac
+
+          # Mask ephemeral credentials so they never appear in Actions logs.
+          echo "::add-mask::$publishable_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$db_url"
+
+          export SUPABASE_URL="$api_url"
+          export SUPABASE_DB_URL="$db_url"
+          export SUPABASE_PUBLISHABLE_KEY="$publishable_key"
+          export SUPABASE_SECRET_KEY="$secret_key"
+
+          mapfile -d '' test_files < <(
+            find supabase/functions -name '*_test.ts' -print0
+          )
+
+          if [[ "${#test_files[@]}" -eq 0 ]]; then
+            echo "ERROR: No Deno tests found."
+            exit 1
+          fi
+
+          echo "Running ${#test_files[@]} Deno test files."
+
+          deno test \
+            --allow-env \
+            --allow-net=127.0.0.1:54321,127.0.0.1:54322 \
+            "${test_files[@]}"
