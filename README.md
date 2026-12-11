@@ -68,7 +68,7 @@ npx supabase secrets list --remote=jvlkeqlnumyynsdggoxs
 
    ```sql
    select vault.create_secret('https://jvlkeqlnumyynsdggoxs.supabase.co', 'project_url');
-   select vault.create_secret('<YOUR_SUPABASE_SERVICE_ROLE_OR_SECRET_KEY>', 'service_role_key');
+   select vault.create_secret('<YOUR_SUPABASE_SECRET_KEY>', 'service_role_key');
    ```
 
    Never hardcode URLs or keys in migration files. `enqueue_item_matching` reads `project_url` and `service_role_key` from `vault.decrypted_secrets` at trigger execution time.
@@ -81,8 +81,8 @@ npx supabase secrets list --remote=jvlkeqlnumyynsdggoxs
    ```
 
 3. **Edge Function Deployment Notes (When Approved)**:
-   - `analyze-item` now stops at `status = 'analyzed'` so the database `AFTER UPDATE OF status` trigger (`trg_items_enqueue_matching`) invokes `match-item` asynchronously via `pg_net`; `match-item` transitions the item to `status = 'active'` only after matching completes. Redeploy both `analyze-item` and `match-item`.
-   - `match-item` validates `apikey` / `Authorization: Bearer` against `SUPABASE_SERVICE_ROLE_KEY` (or `MATCH_ITEM_INTERNAL_SECRET`) via constant-time comparison, OR authenticates an owner user JWT (`item.owner_id === user.id`) for manual retries. If `service_role_key` in Vault uses a non-JWT `sb_secret_...` key, deploy `match-item` with `--no-verify-jwt` and set `MATCH_ITEM_INTERNAL_SECRET` if needed while keeping handler-level auth active.
+   - `analyze-item` now stops at `status = 'analyzed'` so the database `AFTER UPDATE OF status` trigger (`trg_items_enqueue_matching`) invokes `match-item` asynchronously via `pg_net` (`apikey` header only); `match-item` transitions the item to `status = 'active'` only after matching completes. Redeploy both `analyze-item` and `match-item`.
+   - `supabase/config.jsonc` configures `functions.match-item.verify_jwt = false` and `match-item` uses `@supabase/server` `withSupabase({ auth: ['user', 'secret'] })`: internal calls send the project secret key in the `apikey` header only (verified in constant time, using `ctx.supabaseAdmin`), while user-triggered retries authenticate via JWKS-verified `Authorization: Bearer` JWT with owner-only authorization (`item.owner_id === userClaims.id`). Anonymous, publishable-only, non-owner, and invalid-credential requests are rejected (`401`/`403`).
 
 ## Verification Commands
 
@@ -90,7 +90,17 @@ npx supabase secrets list --remote=jvlkeqlnumyynsdggoxs
 # Edge Function checks & unit tests (Deno 2.1.4)
 docker run --rm --user "$(id -u):$(id -g)" -e DENO_DIR=/tmp/deno-cache \
   -v "$PWD:/workspace" -w /workspace/supabase/functions denoland/deno:2.1.4 \
-  sh -c "deno fmt --check && deno lint && deno check analyze-item/index.ts match-item/index.ts _shared/item_metadata.ts _shared/ocr_space.ts _shared/scoring.ts _shared/matching.ts _shared/logger.ts _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts _shared/matching_test.ts && deno test --allow-env _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts _shared/matching_test.ts"
+  sh -c "deno fmt --check && deno lint && deno check analyze-item/index.ts match-item/index.ts _shared/item_metadata.ts _shared/ocr_space.ts _shared/scoring.ts _shared/matching.ts _shared/logger.ts _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts _shared/matching_test.ts _shared/matching_concurrency_integration_test.ts && deno test --allow-env _shared/item_metadata_test.ts _shared/ocr_space_test.ts _shared/scoring_test.ts _shared/matching_test.ts"
+
+# Real DB simultaneous matching & retry concurrency tests (requires running local Supabase)
+eval "$(npx supabase status -o env | grep -E '^(API_URL|DB_URL|PUBLISHABLE_KEY|SECRET_KEY)=')" && \
+docker run --rm --network host --user "$(id -u):$(id -g)" -e DENO_DIR=/tmp/deno-cache \
+  -e SUPABASE_URL="$API_URL" \
+  -e SUPABASE_DB_URL="$DB_URL" \
+  -e SUPABASE_PUBLISHABLE_KEYS="{\"default\":\"$PUBLISHABLE_KEY\"}" \
+  -e SUPABASE_SECRET_KEYS="{\"default\":\"$SECRET_KEY\"}" \
+  -v "$PWD:/workspace" -w /workspace/supabase/functions denoland/deno:2.1.4 \
+  deno test --allow-env --allow-net _shared/matching_concurrency_integration_test.ts
 
 # Local Postgres migrations + pgTAP RLS, FTS/pg_trgm, and matching trigger tests
 npx supabase db reset && npx supabase test db

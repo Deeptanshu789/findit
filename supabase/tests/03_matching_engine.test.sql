@@ -1,6 +1,6 @@
 begin;
 
-select plan(20);
+select plan(29);
 
 -- 1. All new SECURITY DEFINER functions enforce SET search_path = ''
 select is(
@@ -13,13 +13,21 @@ select is(
         'create_match_notifications',
         'enqueue_item_matching',
         'trg_enqueue_item_matching_fn',
-        'retry_failed_item_matching'
+        'retry_failed_item_matching',
+        'validate_match_pair_orientation'
       )
       and p.prosecdef = true
       and ('search_path=""' = any(coalesce(p.proconfig, array[]::text[])))
   ),
-  4,
-  'all 4 matching/notification SECURITY DEFINER functions enforce empty search_path'
+  5,
+  'all 5 matching/notification SECURITY DEFINER functions enforce empty search_path'
+);
+
+select has_index(
+  'public',
+  'matches',
+  'idx_matches_symmetric_pair_unique',
+  'symmetric unique index exists on matches(least, greatest)'
 );
 
 select is(
@@ -108,6 +116,18 @@ select is(
   'queued pg_net request records match_status=queued (not completed) and preserves analyzed status'
 );
 
+select is(
+  (
+    select (headers ? 'apikey')
+       and not (headers ? 'Authorization')
+       and not (headers ? 'authorization')
+    from net.http_request_queue
+    where id = (select match_request_id from public.items where id = 'aaaaaaaa-1111-1111-1111-111111111111')
+  ),
+  true,
+  'queued pg_net request sends apikey header only without Authorization Bearer'
+);
+
 -- Simulate failed pg_net HTTP 500 response for that request and verify recovery re-queues safely
 insert into net._http_response (id, status_code, error_msg, timed_out, created)
 values (
@@ -175,22 +195,35 @@ select is(
   'conflicting match insert does not duplicate notifications'
 );
 
--- Same-owner safety guard on notification trigger
-insert into public.matches (id, lost_item_id, found_item_id, score, reason, status, participants)
-values (
-  'eeeeeeee-4444-4444-4444-444444444444',
-  'aaaaaaaa-1111-1111-1111-111111111111',
-  'cccccccc-1111-1111-1111-111111111111',
-  0.75,
-  'Same owner test',
-  'pending',
-  array['11111111-1111-1111-1111-111111111111'::uuid, '11111111-1111-1111-1111-111111111111'::uuid]
+-- Same-owner LOST/FOUND pair is rejected at DB trigger boundary with SQLSTATE 23514
+select throws_ok(
+  $$
+    insert into public.matches (id, lost_item_id, found_item_id, score, reason, status, participants)
+    values (
+      'eeeeeeee-4444-4444-4444-444444444444',
+      'aaaaaaaa-1111-1111-1111-111111111111',
+      'cccccccc-1111-1111-1111-111111111111',
+      0.75,
+      'Same owner test',
+      'pending',
+      array['11111111-1111-1111-1111-111111111111'::uuid, '11111111-1111-1111-1111-111111111111'::uuid]
+    )
+  $$,
+  '23514',
+  null,
+  'matches rejects same-owner LOST/FOUND pair with SQLSTATE 23514'
+);
+
+select is(
+  (select count(*)::int from public.matches where id = 'eeeeeeee-4444-4444-4444-444444444444'),
+  0,
+  'rejected same-owner insert creates no match row'
 );
 
 select is(
   (select count(*)::int from public.notifications where match_id = 'eeeeeeee-4444-4444-4444-444444444444'),
   0,
-  'notification trigger refuses to notify on same-owner match rows'
+  'rejected same-owner insert creates no notifications'
 );
 
 -- 6. RLS & privilege verification: participants can read own match & mark own notification read
@@ -248,6 +281,108 @@ select is(
   (select count(*)::int from public.notifications where match_id = 'dddddddd-3333-3333-3333-333333333333'),
   0,
   'non-participant Eve cannot read Alice/Bob notifications'
+);
+
+-- 7. Simultaneous matching candidate discovery & canonical/symmetric match guards
+reset role;
+
+insert into public.items (id, owner_id, type, title, note, location_text, image_path, status, ai)
+values
+  (
+    'ffffffff-1111-1111-1111-111111111111',
+    '11111111-1111-1111-1111-111111111111',
+    'lost',
+    'Green Steel Flask',
+    'Lost near Engineering',
+    'Engineering Hall',
+    '11111111-1111-1111-1111-111111111111/ffffffff-1111-1111-1111-111111111111.jpg',
+    'analyzed',
+    '{"isValidItem":true,"category":"bottle","colors":["green"],"labels":[{"label":"Bottle","confidence":0.95}]}'::jsonb
+  ),
+  (
+    'ffffffff-2222-2222-2222-222222222222',
+    '22222222-2222-2222-2222-222222222222',
+    'found',
+    'Green Steel Flask Found',
+    'Found near Engineering bench',
+    'Engineering Hall',
+    '22222222-2222-2222-2222-222222222222/ffffffff-2222-2222-2222-222222222222.jpg',
+    'analyzed',
+    '{"isValidItem":true,"category":"bottle","colors":["green"],"labels":[{"label":"Bottle","confidence":0.94}]}'::jsonb
+  ),
+  (
+    'ffffffff-3333-3333-3333-333333333333',
+    '22222222-2222-2222-2222-222222222222',
+    'found',
+    'Green Steel Flask Processing',
+    'Still analyzing',
+    'Engineering Hall',
+    '22222222-2222-2222-2222-222222222222/ffffffff-3333-3333-3333-333333333333.jpg',
+    'processing',
+    null
+  );
+
+set local role service_role;
+select is(
+  (
+    select count(*)::int
+    from public.find_candidates('ffffffff-1111-1111-1111-111111111111', 20)
+    where item_id = 'ffffffff-2222-2222-2222-222222222222'
+  ),
+  1,
+  'find_candidates discovers concurrent opposite-type item in analyzed status'
+);
+select is(
+  (
+    select count(*)::int
+    from public.find_candidates('ffffffff-2222-2222-2222-222222222222', 20)
+    where item_id = 'ffffffff-1111-1111-1111-111111111111'
+  ),
+  1,
+  'find_candidates works symmetrically for concurrent analyzed found->lost item'
+);
+select is(
+  (
+    select count(*)::int
+    from public.find_candidates('ffffffff-1111-1111-1111-111111111111', 20)
+    where item_id = 'ffffffff-3333-3333-3333-333333333333'
+  ),
+  0,
+  'find_candidates still excludes items in processing status'
+);
+reset role;
+
+select throws_ok(
+  $$
+    insert into public.matches (lost_item_id, found_item_id, score, reason, status, participants)
+    values (
+      'ffffffff-2222-2222-2222-222222222222',
+      'ffffffff-1111-1111-1111-111111111111',
+      0.85,
+      'Swapped orientation',
+      'pending',
+      array['11111111-1111-1111-1111-111111111111'::uuid, '22222222-2222-2222-2222-222222222222'::uuid]
+    )
+  $$,
+  '23514',
+  null,
+  'matches rejects swapped found->lost orientation at DB trigger boundary'
+);
+
+select lives_ok(
+  $$
+    insert into public.matches (id, lost_item_id, found_item_id, score, reason, status, participants)
+    values (
+      'ffffffff-4444-4444-4444-444444444444',
+      'ffffffff-1111-1111-1111-111111111111',
+      'ffffffff-2222-2222-2222-222222222222',
+      0.85,
+      'Valid different-owner LOST/FOUND pair',
+      'pending',
+      array['11111111-1111-1111-1111-111111111111'::uuid, '22222222-2222-2222-2222-222222222222'::uuid]
+    )
+  $$,
+  'matches accepts valid LOST/FOUND pair belonging to different owners'
 );
 
 select * from finish();

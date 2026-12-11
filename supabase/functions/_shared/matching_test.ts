@@ -1,12 +1,14 @@
 import { assertEquals } from "jsr:@std/assert@1.0.19";
+import { exportJWK, generateKeyPair, SignJWT } from "npm:jose@6.3.1";
 import {
   buildQualifyingMatches,
+  createMatchItemHandler,
   type FindCandidateRow,
   type MatchingRepo,
   type MatchInsertPayload,
   type MatchSourceItemRow,
+  resolveMatchItemServerEnv,
   runItemMatching,
-  verifyMatchItemAuth,
 } from "./matching.ts";
 import { DEFAULT_MATCH_SCORE_THRESHOLD, resolveMatchThreshold } from "./scoring.ts";
 
@@ -305,64 +307,347 @@ Deno.test("runItemMatching preserves analyzed status on failure and succeeds cle
   assertEquals(matchErrorCode, null);
 });
 
-Deno.test("verifyMatchItemAuth rejects unauthenticated/anon/non-owner callers and accepts service & owner", async () => {
-  const serviceKey = "super-secret-service-role-key-123456";
+Deno.test("createMatchItemHandler enforces @supabase/server ['user', 'secret'] auth & owner checks", async () => {
+  const { publicKey, privateKey } = await generateKeyPair("ES256");
+  const { privateKey: wrongPrivateKey } = await generateKeyPair("ES256");
+  const jwk = await exportJWK(publicKey);
+  jwk.kid = "test-kid-1";
+  jwk.alg = "ES256";
+  jwk.use = "sig";
 
-  // 1. Unauthenticated caller -> 401
-  const unauth = await verifyMatchItemAuth({
-    apikeyHeader: null,
-    authHeader: null,
-    itemId: "item-1",
-    serviceRoleKey: serviceKey,
-    verifyUserJwt: () => Promise.resolve(null),
-    fetchItemOwner: () => Promise.resolve("alice"),
-  });
-  assertEquals(unauth.authorized, false);
-  if (!unauth.authorized) assertEquals(unauth.statusCode, 401);
+  const secretKey = ["sb", "secret", "test_internal_0123456789"].join("_");
+  const publishableKey = ["sb", "publishable", "test_public_0123456789"].join("_");
+  const aliceId = "11111111-1111-1111-1111-111111111111";
+  const bobId = "22222222-2222-2222-2222-222222222222";
+  const itemId = "aaaaaaaa-1111-1111-1111-111111111111";
 
-  // 2. Anon key only (not matching service key) -> 401
-  const anonOnly = await verifyMatchItemAuth({
-    apikeyHeader: "sb_publishable_public_anon_key",
-    authHeader: "Bearer sb_publishable_public_anon_key",
-    itemId: "item-1",
-    serviceRoleKey: serviceKey,
-    verifyUserJwt: () => Promise.resolve(null),
-    fetchItemOwner: () => Promise.resolve("alice"),
-  });
-  assertEquals(anonOnly.authorized, false);
-  if (!anonOnly.authorized) assertEquals(anonOnly.statusCode, 401);
+  async function mintJwt(params: {
+    sub: string;
+    role?: string | null;
+    isAnonymous?: boolean;
+    expSeconds?: number;
+    key?: CryptoKey;
+  }): Promise<string> {
+    const jwt = new SignJWT({
+      ...(params.role === null ? {} : { role: params.role ?? "authenticated" }),
+      ...(params.isAnonymous !== undefined ? { is_anonymous: params.isAnonymous } : {}),
+    })
+      .setProtectedHeader({ alg: "ES256", kid: "test-kid-1" })
+      .setSubject(params.sub)
+      .setIssuedAt()
+      .setExpirationTime(
+        Math.floor(Date.now() / 1000) + (params.expSeconds ?? 300),
+      );
+    return await jwt.sign(params.key ?? privateKey);
+  }
 
-  // 3. Service-to-service apikey -> authorized as service
-  const serviceOk = await verifyMatchItemAuth({
-    apikeyHeader: serviceKey,
-    authHeader: `Bearer ${serviceKey}`,
-    itemId: "item-1",
-    serviceRoleKey: serviceKey,
-    verifyUserJwt: () => Promise.resolve(null),
-    fetchItemOwner: () => Promise.resolve("alice"),
+  let runCalls = 0;
+  let itemStatus = "analyzed";
+  const handler = createMatchItemHandler({
+    env: {
+      url: "http://127.0.0.1:54321",
+      publishableKeys: { default: publishableKey },
+      secretKeys: { default: secretKey },
+      jwks: { keys: [jwk] },
+    },
+    repoFactory: () => {
+      itemStatus = "analyzed";
+      return {
+        fetchSourceItem: (id) =>
+          Promise.resolve(
+            id === itemId
+              ? {
+                id: itemId,
+                owner_id: aliceId,
+                type: "lost",
+                title: "Black HydroFlask Bottle",
+                note: "Lost in library",
+                location_text: "Science Library",
+                status: itemStatus,
+                ai: {
+                  category: "bottle",
+                  colors: ["black"],
+                  labels: [{ label: "Bottle", confidence: 0.9 }],
+                },
+              }
+              : null,
+          ),
+        markMatchRunning: () => {
+          runCalls++;
+          return Promise.resolve();
+        },
+        findCandidates: () =>
+          Promise.resolve([
+            makeCandidate({ item_id: "found-99", owner_id: bobId }),
+          ]),
+        insertMatchesIgnoreConflicts: () => Promise.resolve({ insertedIds: ["match-99"] }),
+        markItemActive: () => {
+          itemStatus = "active";
+          return Promise.resolve(true);
+        },
+        markMatchFailed: () => Promise.resolve(),
+      };
+    },
   });
-  assertEquals(serviceOk, { authorized: true, mode: "service" });
 
-  // 4. Non-owner user JWT -> 403
-  const nonOwner = await verifyMatchItemAuth({
-    apikeyHeader: "sb_publishable_public_anon_key",
-    authHeader: "Bearer valid-bob-jwt",
-    itemId: "item-1",
-    serviceRoleKey: serviceKey,
-    verifyUserJwt: () => Promise.resolve("bob"),
-    fetchItemOwner: () => Promise.resolve("alice"),
-  });
-  assertEquals(nonOwner.authorized, false);
-  if (!nonOwner.authorized) assertEquals(nonOwner.statusCode, 403);
+  function postReq(headers: Record<string, string>, targetItemId = itemId): Request {
+    return new Request("http://127.0.0.1:54321/functions/v1/match-item", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...headers,
+      },
+      body: JSON.stringify({ itemId: targetItemId, source: "test" }),
+    });
+  }
 
-  // 5. Owner user JWT -> authorized as owner
-  const ownerOk = await verifyMatchItemAuth({
-    apikeyHeader: "sb_publishable_public_anon_key",
-    authHeader: "Bearer valid-alice-jwt",
-    itemId: "item-1",
-    serviceRoleKey: serviceKey,
-    verifyUserJwt: () => Promise.resolve("alice"),
-    fetchItemOwner: () => Promise.resolve("alice"),
-  });
-  assertEquals(ownerOk, { authorized: true, mode: "owner", userId: "alice" });
+  // 1. Secret apikey-only request succeeds (without Authorization Bearer)
+  runCalls = 0;
+  const secretOnlyRes = await handler(postReq({ apikey: secretKey }));
+  assertEquals(secretOnlyRes.status, 200);
+  const secretBody = await secretOnlyRes.json();
+  assertEquals(secretBody.ok, true);
+  assertEquals(secretBody.status, "active");
+  assertEquals(secretBody.matchesInserted, 1);
+  assertEquals(runCalls, 1);
+
+  // 2. Owner JWT succeeds
+  runCalls = 0;
+  const aliceJwt = await mintJwt({ sub: aliceId });
+  const ownerRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${aliceJwt}`,
+    }),
+  );
+  assertEquals(ownerRes.status, 200);
+  const ownerBody = await ownerRes.json();
+  assertEquals(ownerBody.ok, true);
+  assertEquals(ownerBody.status, "active");
+  assertEquals(runCalls, 1);
+
+  // 3. Non-owner JWT is rejected with 403 and never invokes matching
+  runCalls = 0;
+  const bobJwt = await mintJwt({ sub: bobId });
+  const nonOwnerRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${bobJwt}`,
+    }),
+  );
+  assertEquals(nonOwnerRes.status, 403);
+  const nonOwnerBody = await nonOwnerRes.json();
+  assertEquals(nonOwnerBody.errorCode, "FORBIDDEN");
+  assertEquals(runCalls, 0);
+
+  // 4a. Unauthenticated request (no credentials) is rejected with 401
+  const unauthRes = await handler(postReq({}));
+  assertEquals(unauthRes.status, 401);
+
+  // 4b. Publishable-only request (apikey only) is rejected with 401
+  const pubOnlyRes = await handler(postReq({ apikey: publishableKey }));
+  assertEquals(pubOnlyRes.status, 401);
+
+  // 4c. Publishable key in both apikey and Authorization is rejected with 401
+  const pubBothRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${publishableKey}`,
+    }),
+  );
+  assertEquals(pubBothRes.status, 401);
+
+  // 4d. Anonymous user JWT is rejected with 401
+  const anonUserJwt = await mintJwt({ sub: bobId, isAnonymous: true });
+  const anonJwtRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${anonUserJwt}`,
+    }),
+  );
+  assertEquals(anonJwtRes.status, 401);
+
+  // 4e. Anon role JWT is rejected with 401
+  const anonRoleJwt = await mintJwt({ sub: bobId, role: "anon" });
+  const anonRoleRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${anonRoleJwt}`,
+    }),
+  );
+  assertEquals(anonRoleRes.status, 401);
+
+  // 4f. Validly signed JWT with missing role claim is rejected with 401 (fail-closed)
+  const missingRoleJwt = await mintJwt({ sub: aliceId, role: null });
+  const missingRoleRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${missingRoleJwt}`,
+    }),
+  );
+  assertEquals(missingRoleRes.status, 401);
+  assertEquals(runCalls, 0);
+
+  // 5a. Invalid JWT token string (even with valid publishable key) is rejected with 401
+  const badJwtRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: "Bearer not.a.valid.jwt",
+    }),
+  );
+  assertEquals(badJwtRes.status, 401);
+
+  // 5b. Wrong signing key JWT is rejected with 401
+  const wrongSigJwt = await mintJwt({ sub: aliceId, key: wrongPrivateKey });
+  const wrongSigRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${wrongSigJwt}`,
+    }),
+  );
+  assertEquals(wrongSigRes.status, 401);
+
+  // 5c. Expired JWT is rejected with 401
+  const expiredJwt = await mintJwt({ sub: aliceId, expSeconds: -60 });
+  const expiredRes = await handler(
+    postReq({
+      apikey: publishableKey,
+      Authorization: `Bearer ${expiredJwt}`,
+    }),
+  );
+  assertEquals(expiredRes.status, 401);
+
+  // 5d. Invalid secret apikey is rejected with 401
+  const badSecretRes = await handler(
+    postReq({ apikey: ["sb", "secret", "wrong_key_0123456789"].join("_") }),
+  );
+  assertEquals(badSecretRes.status, 401);
+
+  // 5e. Secret key sent in Authorization: Bearer without apikey is rejected with 401
+  const secretInBearerRes = await handler(
+    postReq({ Authorization: `Bearer ${secretKey}` }),
+  );
+  assertEquals(secretInBearerRes.status, 401);
+  assertEquals(runCalls, 0);
+});
+
+Deno.test("resolveMatchItemServerEnv never maps legacy env vars and uses native @supabase/server env", async () => {
+  const trackedKeys = [
+    "SUPABASE_URL",
+    "SUPABASE_PUBLISHABLE_KEY",
+    "SUPABASE_PUBLISHABLE_KEYS",
+    "SUPABASE_SECRET_KEY",
+    "SUPABASE_SECRET_KEYS",
+    "SUPABASE_JWKS",
+    "SUPABASE_ANON_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+  ] as const;
+  const saved: Record<string, string | undefined> = {};
+  for (const k of trackedKeys) {
+    saved[k] = Deno.env.get(k);
+    Deno.env.delete(k);
+  }
+
+  try {
+    // Legacy keys alone must not produce modern publishableKeys / secretKeys overrides.
+    Deno.env.set("SUPABASE_ANON_KEY", "legacy-anon-jwt");
+    Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "legacy-service-jwt");
+    assertEquals(resolveMatchItemServerEnv(), undefined);
+    assertEquals(resolveMatchItemServerEnv({}), undefined);
+
+    // Provision native @supabase/server@1.10.0 plural/JWKS environment variables.
+    const { publicKey, privateKey } = await generateKeyPair("ES256");
+    const jwk = await exportJWK(publicKey);
+    jwk.kid = "env-kid-1";
+    jwk.alg = "ES256";
+    jwk.use = "sig";
+
+    const modernSecret = ["sb", "secret", "native_env_key_0123456789"].join("_");
+    const modernPublishable = ["sb", "publishable", "native_env_key_0123456789"].join("_");
+    const aliceId = "11111111-1111-1111-1111-111111111111";
+    const bobId = "22222222-2222-2222-2222-222222222222";
+    const itemId = "aaaaaaaa-1111-1111-1111-111111111111";
+
+    Deno.env.set("SUPABASE_URL", "http://127.0.0.1:54321");
+    Deno.env.set("SUPABASE_SECRET_KEYS", JSON.stringify({ default: modernSecret }));
+    Deno.env.set("SUPABASE_PUBLISHABLE_KEYS", JSON.stringify({ default: modernPublishable }));
+    Deno.env.set("SUPABASE_JWKS", JSON.stringify({ keys: [jwk] }));
+
+    assertEquals(resolveMatchItemServerEnv(), undefined);
+
+    let itemStatus = "analyzed";
+    const handler = createMatchItemHandler({
+      repoFactory: () => {
+        itemStatus = "analyzed";
+        return {
+          fetchSourceItem: () =>
+            Promise.resolve({
+              id: itemId,
+              owner_id: aliceId,
+              type: "lost",
+              title: "Black HydroFlask Bottle",
+              note: "Lost in library",
+              location_text: "Science Library",
+              status: itemStatus,
+              ai: { category: "bottle", colors: ["black"], labels: [{ label: "Bottle" }] },
+            }),
+          markMatchRunning: () => Promise.resolve(),
+          findCandidates: () => Promise.resolve([]),
+          insertMatchesIgnoreConflicts: () => Promise.resolve({ insertedIds: [] }),
+          markItemActive: () => {
+            itemStatus = "active";
+            return Promise.resolve(true);
+          },
+          markMatchFailed: () => Promise.resolve(),
+        };
+      },
+    });
+
+    const postReq = (headers: Record<string, string>) =>
+      new Request("http://127.0.0.1:54321/functions/v1/match-item", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ itemId, source: "env-test" }),
+      });
+
+    // Secret key from SUPABASE_SECRET_KEYS succeeds.
+    const secretRes = await handler(postReq({ apikey: modernSecret }));
+    assertEquals(secretRes.status, 200);
+
+    // Owner JWT verified against SUPABASE_JWKS succeeds.
+    const ownerJwt = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "ES256", kid: "env-kid-1" })
+      .setSubject(aliceId)
+      .setIssuedAt()
+      .setExpirationTime(Math.floor(Date.now() / 1000) + 300)
+      .sign(privateKey);
+    const ownerRes = await handler(
+      postReq({ apikey: modernPublishable, Authorization: `Bearer ${ownerJwt}` }),
+    );
+    assertEquals(ownerRes.status, 200);
+
+    // Non-owner JWT is rejected with 403.
+    const nonOwnerJwt = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "ES256", kid: "env-kid-1" })
+      .setSubject(bobId)
+      .setIssuedAt()
+      .setExpirationTime(Math.floor(Date.now() / 1000) + 300)
+      .sign(privateKey);
+    const nonOwnerRes = await handler(
+      postReq({ apikey: modernPublishable, Authorization: `Bearer ${nonOwnerJwt}` }),
+    );
+    assertEquals(nonOwnerRes.status, 403);
+
+    // Legacy SUPABASE_SERVICE_ROLE_KEY / SUPABASE_ANON_KEY values are rejected.
+    const legacyServiceRes = await handler(postReq({ apikey: "legacy-service-jwt" }));
+    assertEquals(legacyServiceRes.status, 401);
+
+    const legacyAnonRes = await handler(postReq({ apikey: "legacy-anon-jwt" }));
+    assertEquals(legacyAnonRes.status, 401);
+  } finally {
+    for (const k of trackedKeys) {
+      if (saved[k] === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, saved[k]);
+    }
+  }
 });

@@ -1,5 +1,10 @@
+import { type SupabaseEnv, withSupabase } from "npm:@supabase/server@1.10.0";
+import type { SupabaseClient } from "npm:@supabase/supabase-js@2.120.0";
+import { z } from "npm:zod@3.25.76";
+import { logError, logInfo } from "./logger.ts";
 import {
   DEFAULT_MATCH_SCORE_THRESHOLD,
+  resolveMatchThreshold,
   scoreCandidatePair,
   type ScoringItemInput,
 } from "./scoring.ts";
@@ -213,12 +218,15 @@ export function buildQualifyingMatches(params: {
 export async function runItemMatching(params: {
   itemId: string;
   repo: MatchingRepo;
+  prefetchedSource?: MatchSourceItemRow | null;
   threshold?: number;
   maxMatches?: number;
   candidateLimit?: number;
 }): Promise<RunMatchingResult> {
   const { itemId, repo } = params;
-  const source = await repo.fetchSourceItem(itemId);
+  const source = params.prefetchedSource !== undefined
+    ? params.prefetchedSource
+    : await repo.fetchSourceItem(itemId);
 
   if (!source) {
     return {
@@ -304,110 +312,243 @@ export async function runItemMatching(params: {
   }
 }
 
-export function timingSafeEqualStrings(a: string, b: string): boolean {
-  const enc = new TextEncoder();
-  const bytesA = enc.encode(a);
-  const bytesB = enc.encode(b);
-  const maxLen = Math.max(bytesA.length, bytesB.length);
-  let diff = bytesA.length ^ bytesB.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
-  }
-  return diff === 0 && bytesA.length > 0;
+const MatchItemRequestSchema = z.object({
+  itemId: z.string().uuid("itemId must be a valid UUID"),
+  source: z.string().max(40).optional(),
+});
+
+export interface MatchItemHandlerOptions {
+  env?: Partial<SupabaseEnv>;
+  threshold?: number;
+  repoFactory?: (adminClient: SupabaseClient) => MatchingRepo;
 }
 
-export function hasControlCharacters(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
+export function resolveMatchItemServerEnv(
+  overrides?: Partial<SupabaseEnv>,
+): Partial<SupabaseEnv> | undefined {
+  if (!overrides || Object.keys(overrides).length === 0) {
+    return undefined;
   }
-  return false;
+  return overrides;
 }
 
-export type AuthCheckOutcome =
-  | { authorized: true; mode: "service" }
-  | { authorized: true; mode: "owner"; userId: string }
-  | { authorized: false; statusCode: 401 | 403 | 404; errorCode: string; message: string };
+export function createSupabaseMatchingRepo(adminClient: SupabaseClient): MatchingRepo {
+  return {
+    async fetchSourceItem(id: string): Promise<MatchSourceItemRow | null> {
+      const { data, error } = await adminClient
+        .from("items")
+        .select("id, owner_id, type, title, note, location_text, status, ai")
+        .eq("id", id)
+        .maybeSingle();
+      if (error) throw new Error("MATCH_DB_FETCH_FAILED");
+      return data as MatchSourceItemRow | null;
+    },
 
-/**
- * Handler-level authentication for match-item:
- * - Service-to-service (pg_net / cron): requires `apikey` or `Authorization: Bearer`
- *   matching SUPABASE_SERVICE_ROLE_KEY (or MATCH_ITEM_INTERNAL_SECRET) in constant time.
- * - Authenticated user retry: requires valid user JWT (`auth.getUser`) AND `item.owner_id === user.id`.
- * - Rejects unauthenticated callers and anon-only tokens with 401.
- */
-export async function verifyMatchItemAuth(params: {
-  apikeyHeader: string | null;
-  authHeader: string | null;
-  itemId: string;
-  serviceRoleKey: string;
-  internalSecret?: string;
-  verifyUserJwt: (token: string) => Promise<string | null>;
-  fetchItemOwner: (itemId: string) => Promise<string | null>;
-}): Promise<AuthCheckOutcome> {
-  const apiKey = (params.apikeyHeader ?? "").trim();
-  const authRaw = (params.authHeader ?? "").trim();
-  const bearer = /^Bearer\s+\S+$/i.test(authRaw) ? authRaw.replace(/^Bearer\s+/i, "").trim() : "";
+    async markMatchRunning(id: string): Promise<void> {
+      const { error } = await adminClient
+        .from("items")
+        .update({
+          match_status: "running",
+          last_match_attempt_at: new Date().toISOString(),
+        })
+        .eq("id", id)
+        .eq("status", "analyzed");
+      if (error) throw new Error("MATCH_DB_UPDATE_FAILED");
+    },
 
-  if ((apiKey && hasControlCharacters(apiKey)) || (bearer && hasControlCharacters(bearer))) {
-    return {
-      authorized: false,
-      statusCode: 401,
-      errorCode: "UNAUTHORIZED",
-      message: "Malformed authentication header.",
-    };
-  }
+    async findCandidates(id: string, limit: number): Promise<FindCandidateRow[]> {
+      const { data, error } = await adminClient.rpc("find_candidates", {
+        p_item_id: id,
+        p_limit: limit,
+      });
+      if (error) throw new Error("MATCH_RPC_FAILED");
+      return (data ?? []) as FindCandidateRow[];
+    },
 
-  const validSecrets = [params.serviceRoleKey, params.internalSecret ?? ""]
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+    async insertMatchesIgnoreConflicts(
+      rows: MatchInsertPayload[],
+    ): Promise<{ insertedIds: string[] }> {
+      if (rows.length === 0) return { insertedIds: [] };
+      const orderedRows = [...rows].sort((a, b) =>
+        a.lost_item_id.localeCompare(b.lost_item_id) ||
+        a.found_item_id.localeCompare(b.found_item_id)
+      );
+      // ON CONFLICT DO NOTHING preserves existing confirmed/rejected matches and
+      // only triggers trg_matches_create_notifications for newly inserted rows.
+      const { data, error } = await adminClient
+        .from("matches")
+        .upsert(orderedRows, {
+          onConflict: "lost_item_id,found_item_id",
+          ignoreDuplicates: true,
+        })
+        .select("id");
+      if (error) throw new Error("MATCH_INSERT_FAILED");
+      return {
+        insertedIds: (data ?? []).map((r: { id: string }) => r.id),
+      };
+    },
 
-  for (const secret of validSecrets) {
-    if (
-      (apiKey && timingSafeEqualStrings(apiKey, secret)) ||
-      (bearer && timingSafeEqualStrings(bearer, secret))
-    ) {
-      return { authorized: true, mode: "service" };
-    }
-  }
+    async markItemActive(id: string): Promise<boolean> {
+      const { data, error } = await adminClient
+        .from("items")
+        .update({
+          status: "active",
+          match_status: "completed",
+          match_error_code: null,
+          matched_at: new Date().toISOString(),
+        })
+        .eq("id", id)
+        .eq("status", "analyzed")
+        .select("id");
+      if (error) throw new Error("MATCH_ACTIVATION_FAILED");
+      return (data ?? []).length > 0;
+    },
 
-  if (!bearer) {
-    return {
-      authorized: false,
-      statusCode: 401,
-      errorCode: "UNAUTHORIZED",
-      message: "Missing service secret or bearer token.",
-    };
-  }
+    async markMatchFailed(id: string, errorCode: string): Promise<void> {
+      await adminClient
+        .from("items")
+        .update({
+          match_status: "failed",
+          match_error_code: errorCode,
+        })
+        .eq("id", id)
+        .eq("status", "analyzed");
+    },
+  };
+}
 
-  const userId = await params.verifyUserJwt(bearer);
-  if (!userId) {
-    return {
-      authorized: false,
-      statusCode: 401,
-      errorCode: "UNAUTHORIZED",
-      message: "Invalid session token.",
-    };
-  }
+export function createMatchItemHandler(
+  options: MatchItemHandlerOptions = {},
+): (req: Request) => Promise<Response> {
+  const resolvedEnv = resolveMatchItemServerEnv(options.env);
 
-  const ownerId = await params.fetchItemOwner(params.itemId);
-  if (!ownerId) {
-    return {
-      authorized: false,
-      statusCode: 404,
-      errorCode: "ITEM_NOT_FOUND",
-      message: "Item not found.",
-    };
-  }
+  return withSupabase(
+    {
+      auth: ["user", "secret"],
+      ...(resolvedEnv ? { env: resolvedEnv } : {}),
+    },
+    async (req, ctx) => {
+      if (req.method !== "POST") {
+        return Response.json(
+          { errorCode: "METHOD_NOT_ALLOWED", message: "Use POST." },
+          { status: 405 },
+        );
+      }
 
-  if (ownerId !== userId) {
-    return {
-      authorized: false,
-      statusCode: 403,
-      errorCode: "FORBIDDEN",
-      message: "Only the item owner or service role can run matching for this item.",
-    };
-  }
+      const startedAt = Date.now();
+      let rawBody: unknown;
+      try {
+        rawBody = await req.json();
+      } catch {
+        return Response.json(
+          { errorCode: "INVALID_JSON", message: "Malformed JSON body." },
+          { status: 400 },
+        );
+      }
 
-  return { authorized: true, mode: "owner", userId };
+      const parsed = MatchItemRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return Response.json(
+          {
+            errorCode: "INVALID_INPUT",
+            message: parsed.error.issues[0]?.message ?? "Invalid request payload.",
+          },
+          { status: 400 },
+        );
+      }
+
+      const { itemId, source } = parsed.data;
+      const repo = (options.repoFactory ?? createSupabaseMatchingRepo)(ctx.supabaseAdmin);
+      let prefetchedSource: MatchSourceItemRow | null | undefined;
+
+      if (ctx.authMode === "user") {
+        const userId = ctx.userClaims?.id?.trim() ?? "";
+        const role = ctx.userClaims?.role;
+        const isAnonymous = ctx.jwtClaims?.is_anonymous === true;
+        if (!userId || isAnonymous || role !== "authenticated") {
+          return Response.json(
+            {
+              errorCode: "UNAUTHORIZED",
+              message: "Authenticated user session required.",
+            },
+            { status: 401 },
+          );
+        }
+
+        try {
+          prefetchedSource = await repo.fetchSourceItem(itemId);
+        } catch {
+          return Response.json(
+            { errorCode: "MATCH_DB_FETCH_FAILED", message: "Could not load item." },
+            { status: 500 },
+          );
+        }
+
+        if (!prefetchedSource) {
+          return Response.json(
+            { errorCode: "ITEM_NOT_FOUND", message: "Item not found." },
+            { status: 404 },
+          );
+        }
+
+        if (prefetchedSource.owner_id !== userId) {
+          return Response.json(
+            {
+              errorCode: "FORBIDDEN",
+              message: "Only the item owner or internal service secret can run matching.",
+            },
+            { status: 403 },
+          );
+        }
+      } else if (ctx.authMode !== "secret") {
+        return Response.json(
+          { errorCode: "UNAUTHORIZED", message: "Unsupported authentication mode." },
+          { status: 401 },
+        );
+      }
+
+      logInfo({
+        event: "match_item_started",
+        itemId,
+        authMode: ctx.authMode,
+        source: source ?? "direct",
+      });
+
+      const threshold = options.threshold ??
+        resolveMatchThreshold(Deno.env.get("MATCH_SCORE_THRESHOLD"));
+
+      const result = await runItemMatching({
+        itemId,
+        repo,
+        prefetchedSource,
+        threshold,
+        maxMatches: 5,
+        candidateLimit: 20,
+      });
+
+      if (result.ok) {
+        logInfo({
+          event: "match_item_completed",
+          itemId,
+          status: result.status,
+          candidatesChecked: result.candidatesChecked,
+          qualifyingMatches: result.qualifyingMatches,
+          matchesInserted: result.matchesInserted,
+          alreadyActive: Boolean(result.alreadyActive),
+          skipped: Boolean(result.skipped),
+          durationMs: Date.now() - startedAt,
+        });
+      } else {
+        logError({
+          event: "match_item_failed",
+          itemId,
+          status: result.status,
+          errorCode: result.errorCode ?? "MATCH_EXECUTION_FAILED",
+          durationMs: Date.now() - startedAt,
+        });
+      }
+
+      return Response.json(result, { status: result.statusCode });
+    },
+  );
 }
