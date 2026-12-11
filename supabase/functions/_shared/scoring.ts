@@ -1,5 +1,18 @@
 import type { ItemCategory } from "./item_metadata.ts";
 
+export const DEFAULT_MATCH_SCORE_THRESHOLD = 0.55;
+
+export function resolveMatchThreshold(raw?: string | number | null): number {
+  if (raw === undefined || raw === null || raw === "") {
+    return DEFAULT_MATCH_SCORE_THRESHOLD;
+  }
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_MATCH_SCORE_THRESHOLD;
+  }
+  return Math.max(0.1, Math.min(0.95, parsed));
+}
+
 export interface ScoringItemInput {
   id: string;
   type: "lost" | "found";
@@ -22,6 +35,7 @@ export interface ScoreComponents {
 }
 
 export interface MatchScoreResult {
+  /** Deterministic similarity ranking score in [0, 1] (not a calibrated probability). */
   totalScore: number;
   components: ScoreComponents;
   reason: string;
@@ -62,7 +76,7 @@ export function tokenizeSafeText(text: string): string[] {
 }
 
 /**
- * Computes normalized lexical token overlap (F1/Dice-Jaccard blend) in [0, 1]
+ * Computes normalized lexical token overlap (F1/Dice blend) in [0, 1]
  * matching PostgreSQL FTS term overlap semantics without semantic embeddings.
  */
 export function computeFtsRelevance(tokensA: string[], tokensB: string[]): number {
@@ -174,6 +188,7 @@ export function buildExplainableMatchReason(params: {
     );
   }
 
+  // Never include raw or masked OCR strings in user-facing match reasons.
   if (components.ocrKeywordOverlap > 0.2) {
     parts.push("matching label text");
   }
@@ -183,12 +198,20 @@ export function buildExplainableMatchReason(params: {
   }
 
   const summary = `Matched on ${parts.join(", ")}.`;
-  return summary.charAt(0).toUpperCase() + summary.slice(1);
+  const formatted = summary.charAt(0).toUpperCase() + summary.slice(1);
+  return formatted.slice(0, 500);
 }
 
+/**
+ * Individual component hints from Postgres `find_candidates`.
+ * Intentionally excludes pre-weighted `lexical_score` to avoid double-counting.
+ */
 export interface DbLexicalHints {
   ftsScore?: number;
   trigramScore?: number;
+  categoryScore?: number;
+  colorScore?: number;
+  labelScore?: number;
 }
 
 export function scoreCandidatePair(
@@ -227,9 +250,21 @@ export function scoreCandidatePair(
     ? clamp01(Math.max(localTrigram, dbHints.trigramScore))
     : localTrigram;
 
-  const imageLabelOverlap = computeSetJaccard(source.labels, candidate.labels);
-  const categoryAgreement = computeCategoryAgreement(source.category, candidate.category);
-  const colorOverlap = computeSetJaccard(source.colors, candidate.colors);
+  const localLabels = computeSetJaccard(source.labels, candidate.labels);
+  const imageLabelOverlap = dbHints?.labelScore !== undefined
+    ? clamp01(Math.max(localLabels, dbHints.labelScore))
+    : localLabels;
+
+  const localCategory = computeCategoryAgreement(source.category, candidate.category);
+  const categoryAgreement = dbHints?.categoryScore !== undefined
+    ? clamp01(Math.max(localCategory, dbHints.categoryScore))
+    : localCategory;
+
+  const localColors = computeSetJaccard(source.colors, candidate.colors);
+  const colorOverlap = dbHints?.colorScore !== undefined
+    ? clamp01(Math.max(localColors, dbHints.colorScore))
+    : localColors;
+
   const ocrKeywordOverlap = computeSafeOcrOverlap(source.ocrText, candidate.ocrText);
 
   const components: ScoreComponents = {
