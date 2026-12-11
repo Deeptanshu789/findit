@@ -104,18 +104,18 @@ jobs:
           echo "ERROR: NDK installation failed after three attempts."
           exit 1
 
-      - name: Configure CI Gradle Maven Central mirror
+      - name: Configure CI Gradle Maven Central mirror and Flutter repo
         shell: bash
         run: |
           set -euo pipefail
 
           mirror_base="https://maven-central.storage-download.googleapis.com/maven2"
-          preflight_artifacts=(
+          kotlin_preflight_artifacts=(
             "org/jetbrains/kotlin/kotlin-gradle-plugins-bom/2.2.20/kotlin-gradle-plugins-bom-2.2.20.pom"
             "org/jetbrains/kotlin/kotlin-stdlib/2.3.20/kotlin-stdlib-2.3.20.pom"
           )
 
-          for artifact in "${preflight_artifacts[@]}"; do
+          for artifact in "${kotlin_preflight_artifacts[@]}"; do
             http_code="$(
               curl -fsSLI --retry 3 --retry-delay 2 --max-time 15 \
                 -o /dev/null -w '%{http_code}' \
@@ -128,6 +128,56 @@ jobs:
             echo "Mirror preflight OK (HTTP $http_code): $artifact"
           done
 
+          flutter_root="${FLUTTER_ROOT:-}"
+          if [[ -z "$flutter_root" ]] && command -v flutter >/dev/null 2>&1; then
+            flutter_bin="$(command -v flutter)"
+            flutter_root="$(cd "$(dirname "$flutter_bin")/.." && pwd)"
+          fi
+
+          if [[ -z "$flutter_root" || ! -f "$flutter_root/bin/cache/engine.stamp" ]]; then
+            echo "ERROR: Could not locate Flutter SDK engine.stamp for preflight."
+            exit 1
+          fi
+
+          engine_version="$(tr -d '[:space:]' < "$flutter_root/bin/cache/engine.stamp")"
+          if [[ -z "$engine_version" ]]; then
+            echo "ERROR: Flutter SDK engine.stamp is empty."
+            exit 1
+          fi
+
+          realm_prefix=""
+          if [[ -f "$flutter_root/bin/cache/engine.realm" ]]; then
+            engine_realm="$(tr -d '[:space:]' < "$flutter_root/bin/cache/engine.realm")"
+            if [[ -n "$engine_realm" ]]; then
+              realm_prefix="${engine_realm}/"
+            fi
+          fi
+
+          flutter_storage_base="${FLUTTER_STORAGE_BASE_URL:-https://storage.googleapis.com}"
+          flutter_storage_base="${flutter_storage_base%/}"
+          flutter_repo_url="${flutter_storage_base}/${realm_prefix}download.flutter.io"
+
+          flutter_preflight_artifacts=(
+            "flutter_embedding_debug"
+            "armeabi_v7a_debug"
+            "arm64_v8a_debug"
+            "x86_64_debug"
+          )
+
+          for artifact in "${flutter_preflight_artifacts[@]}"; do
+            artifact_path="io/flutter/${artifact}/1.0.0-${engine_version}/${artifact}-1.0.0-${engine_version}.pom"
+            http_code="$(
+              curl -fsSLI --retry 3 --retry-delay 2 --max-time 15 \
+                -o /dev/null -w '%{http_code}' \
+                "${flutter_repo_url}/${artifact_path}"
+            )"
+            if [[ "$http_code" != "200" ]]; then
+              echo "ERROR: Flutter Maven preflight failed ($http_code) for ${artifact_path}"
+              exit 1
+            fi
+            echo "Flutter preflight OK (HTTP $http_code): ${artifact}"
+          done
+
           mkdir -p "$HOME/.gradle/init.d"
           cat <<'EOF' > "$HOME/.gradle/init.d/maven-central-mirror.gradle"
           import org.gradle.api.artifacts.dsl.RepositoryHandler
@@ -137,7 +187,60 @@ jobs:
           def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
           def mirrorNormalized = mirrorUrl.replaceAll('/+$', '')
           def failOnProjectReposBuilds = Collections.newSetFromMap(new IdentityHashMap())
+          def configuredFlutterRepos = Collections.newSetFromMap(new IdentityHashMap())
           def loggedActivation = false
+
+          def resolveFlutterRepoUrl = { File rootDir ->
+              def sdkPath = null
+              try {
+                  if (rootDir != null) {
+                      def localPropsFile = new File(rootDir, "local.properties")
+                      if (localPropsFile.isFile()) {
+                          def props = new Properties()
+                          localPropsFile.withInputStream { props.load(it) }
+                          def fromLocalProps = props.getProperty("flutter.sdk")
+                          if (fromLocalProps != null && !fromLocalProps.trim().isEmpty()) {
+                              sdkPath = fromLocalProps.trim()
+                          }
+                      }
+                  }
+              } catch (Exception ignored) {
+              }
+              if (sdkPath == null) {
+                  def envRoot = System.getenv("FLUTTER_ROOT")
+                  if (envRoot != null && !envRoot.trim().isEmpty()) {
+                      sdkPath = envRoot.trim()
+                  }
+              }
+
+              def realmPrefix = ""
+              if (sdkPath != null) {
+                  def realmFile = new File(sdkPath, "bin/cache/engine.realm")
+                  if (realmFile.isFile()) {
+                      def trimmedRealm = realmFile.getText("UTF-8").trim()
+                      if (!trimmedRealm.isEmpty()) {
+                          realmPrefix = "${trimmedRealm}/"
+                      }
+                  }
+              }
+
+              def baseHost = System.getenv("FLUTTER_STORAGE_BASE_URL")
+              if (baseHost == null || baseHost.trim().isEmpty()) {
+                  baseHost = "https://storage.googleapis.com"
+              }
+              baseHost = baseHost.trim().replaceAll('/+$', '')
+              return "${baseHost}/${realmPrefix}download.flutter.io"
+          }
+
+          def isAndroidFlutterSettings = { settings ->
+              return new File(settings.rootDir, "local.properties").isFile() ||
+                  settings.findProject(":app") != null
+          }
+
+          def isAndroidFlutterBuild = { g ->
+              return new File(g.rootProject.projectDir, "local.properties").isFile() ||
+                  g.rootProject.findProject(":app") != null
+          }
 
           def ensureMirrorFirst = { RepositoryHandler repos ->
               if (repos == null) return
@@ -161,10 +264,41 @@ jobs:
               }
           }
 
+          def ensureFlutterAndMirrorOrder = { RepositoryHandler repos, File rootDir, boolean createFlutterFallback ->
+              if (repos == null) return
+              ensureMirrorFirst(repos)
+
+              def flutterRepo = repos.find { repo ->
+                  repo instanceof MavenArtifactRepository &&
+                      repo.url != null &&
+                      repo.url.toString().toLowerCase(Locale.ROOT).contains("download.flutter.io")
+              }
+
+              if (flutterRepo == null && createFlutterFallback) {
+                  def fallbackUrl = resolveFlutterRepoUrl(rootDir)
+                  flutterRepo = repos.maven {
+                      name = "FlutterEngineMaven"
+                      url = uri(fallbackUrl)
+                  }
+              }
+
+              if (flutterRepo != null) {
+                  if (configuredFlutterRepos.add(flutterRepo)) {
+                      flutterRepo.content { descriptor ->
+                          descriptor.includeGroup("io.flutter")
+                      }
+                  }
+                  if (repos.indexOf(flutterRepo) != 0) {
+                      repos.remove(flutterRepo)
+                      repos.add(0, flutterRepo)
+                  }
+              }
+          }
+
           gradle.beforeSettings { settings ->
               if (!loggedActivation) {
                   loggedActivation = true
-                  println("[CI Gradle Mirror] Active: Google Maven Central mirror ($mirrorUrl) prepended before existing repositories.")
+                  println("[CI Gradle Mirror] Active: Google Maven Central mirror ($mirrorUrl) and io.flutter-scoped Flutter repo ordering enabled.")
               }
               ensureMirrorFirst(settings.pluginManagement.repositories)
           }
@@ -180,26 +314,51 @@ jobs:
                   failOnProjectReposBuilds.add(settings.gradle)
               }
               if (!drm.repositories.isEmpty()) {
-                  ensureMirrorFirst(drm.repositories)
+                  ensureFlutterAndMirrorOrder(
+                      drm.repositories,
+                      settings.rootDir,
+                      isAndroidFlutterSettings(settings),
+                  )
               }
           }
 
           gradle.beforeProject { project ->
               ensureMirrorFirst(project.buildscript.repositories)
               if (!failOnProjectReposBuilds.contains(project.gradle)) {
-                  ensureMirrorFirst(project.repositories)
+                  ensureFlutterAndMirrorOrder(
+                      project.repositories,
+                      project.rootProject.projectDir,
+                      false,
+                  )
               }
           }
 
           gradle.afterProject { project ->
               ensureMirrorFirst(project.buildscript.repositories)
               if (!failOnProjectReposBuilds.contains(project.gradle)) {
-                  ensureMirrorFirst(project.repositories)
+                  ensureFlutterAndMirrorOrder(
+                      project.repositories,
+                      project.rootProject.projectDir,
+                      false,
+                  )
+              }
+          }
+
+          gradle.projectsEvaluated { g ->
+              if (!failOnProjectReposBuilds.contains(g)) {
+                  def androidBuild = isAndroidFlutterBuild(g)
+                  g.allprojects { project ->
+                      ensureFlutterAndMirrorOrder(
+                          project.repositories,
+                          g.rootProject.projectDir,
+                          androidBuild,
+                      )
+                  }
               }
           }
           EOF
 
-          echo "CI Gradle Maven Central mirror configuration is active."
+          echo "CI Gradle Maven Central mirror and io.flutter-scoped Flutter repository configuration is active."
 
       - name: Build Android debug APK
         shell: bash
@@ -211,7 +370,7 @@ jobs:
             echo "ERROR: CI Gradle Maven Central mirror init script is missing."
             exit 1
           fi
-          echo "Using CI Gradle Maven Central mirror init script before Android debug build."
+          echo "Using CI Gradle Maven Central mirror and Flutter repository init script before Android debug build."
 
           for attempt in 1 2 3; do
             log_file="$RUNNER_TEMP/android-build-attempt-$attempt.log"
@@ -226,8 +385,15 @@ jobs:
               exit 0
             fi
 
+            if grep -Eqi \
+              'script compilation error|compile[a-z]*kotlin failed|compile[a-z]*java.*failed|dart compilation failed' \
+              "$log_file"; then
+              echo "Non-transient source or script compilation error. Not retrying."
+              exit 1
+            fi
+
             if ! grep -Eqi \
-              '429|too many requests|premature eof|timed out|temporary failure|could not (get|head)' \
+              'received status code 429|status code 429|http[^0-9]{0,8}429|too many requests|premature eof|timed out|temporary failure|could not (get|head)' \
               "$log_file"; then
               echo "Non-transient Android build failure. Not retrying."
               exit 1
