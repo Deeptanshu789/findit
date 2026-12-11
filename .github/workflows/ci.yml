@@ -62,6 +62,48 @@ jobs:
       - name: Run Flutter tests
         run: flutter test
 
+      - name: Install Android NDK with retry
+        shell: bash
+        env:
+          ANDROID_NDK_VERSION: '28.2.13676358'
+        run: |
+          set -euo pipefail
+
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+
+          if [[ -z "$sdk_root" ]]; then
+            echo "ERROR: Android SDK directory not found."
+            exit 1
+          fi
+
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          ndk_dir="$sdk_root/ndk/$ANDROID_NDK_VERSION"
+
+          if [[ ! -x "$sdkmanager" ]]; then
+            echo "ERROR: sdkmanager not found at $sdkmanager"
+            exit 1
+          fi
+
+          for attempt in 1 2 3; do
+            echo "Installing NDK $ANDROID_NDK_VERSION (attempt $attempt/3)"
+
+            if "$sdkmanager" --install "ndk;$ANDROID_NDK_VERSION" &&
+               [[ -f "$ndk_dir/source.properties" ]]; then
+              echo "NDK installation verified."
+              exit 0
+            fi
+
+            echo "NDK installation failed or is incomplete."
+            rm -rf -- "$ndk_dir"
+
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep $((attempt * 10))
+            fi
+          done
+
+          echo "ERROR: NDK installation failed after three attempts."
+          exit 1
+
       - name: Build Android debug APK
         run: |
           flutter build apk --debug \
