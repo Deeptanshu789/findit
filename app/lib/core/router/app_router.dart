@@ -8,6 +8,7 @@ import '../../features/auth/auth_screen.dart';
 import '../../features/feed/feed_screen.dart';
 import '../../features/feed/item_detail_screen.dart';
 import '../../features/matches/match_detail_screen.dart';
+import '../../features/matches/matches_providers.dart';
 import '../../features/matches/matches_screen.dart';
 import '../../features/post/post_screen.dart';
 import '../../features/profile/profile_screen.dart';
@@ -92,13 +93,16 @@ final appRouterProvider = Provider<GoRouter>((ref) {
   );
 });
 
-class _HomeShellScaffold extends StatelessWidget {
+class _HomeShellScaffold extends ConsumerWidget {
   const _HomeShellScaffold({required this.navigationShell});
 
   final StatefulNavigationShell navigationShell;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(matchesRealtimeSyncProvider);
+    final unreadCount = ref.watch(unreadNotificationsCountProvider);
+
     return Scaffold(
       body: navigationShell,
       bottomNavigationBar: NavigationBar(
@@ -109,23 +113,31 @@ class _HomeShellScaffold extends StatelessWidget {
             initialLocation: index == navigationShell.currentIndex,
           );
         },
-        destinations: const [
-          NavigationDestination(
+        destinations: [
+          const NavigationDestination(
             icon: Icon(Icons.dynamic_feed_outlined),
             selectedIcon: Icon(Icons.dynamic_feed),
             label: 'Feed',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.add_circle_outline),
             selectedIcon: Icon(Icons.add_circle),
             label: 'Post',
           ),
           NavigationDestination(
-            icon: Icon(Icons.compare_arrows_outlined),
-            selectedIcon: Icon(Icons.compare_arrows),
+            icon: Badge.count(
+              count: unreadCount,
+              isLabelVisible: unreadCount > 0,
+              child: const Icon(Icons.compare_arrows_outlined),
+            ),
+            selectedIcon: Badge.count(
+              count: unreadCount,
+              isLabelVisible: unreadCount > 0,
+              child: const Icon(Icons.compare_arrows),
+            ),
             label: 'Matches',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.person_outline),
             selectedIcon: Icon(Icons.person),
             label: 'Profile',

@@ -17,6 +17,18 @@ class AppNotification {
   final bool read;
   final DateTime createdAt;
 
+  AppNotification copyWith({bool? read}) {
+    return AppNotification(
+      id: id,
+      userId: userId,
+      matchId: matchId,
+      title: title,
+      body: body,
+      read: read ?? this.read,
+      createdAt: createdAt,
+    );
+  }
+
   factory AppNotification.fromJson(Map<String, dynamic> json) {
     return AppNotification(
       id: json['id'] as String,
