@@ -8,6 +8,7 @@ import '../../core/supabase/supabase_providers.dart';
 import '../../core/utils/ocr_masking.dart';
 import '../../core/widgets/async_state_view.dart';
 import '../../core/widgets/signed_item_image.dart';
+import '../matches/matches_providers.dart';
 import '../profile/profile_providers.dart';
 import 'feed_providers.dart';
 
@@ -213,6 +214,62 @@ class ItemDetailScreen extends ConsumerWidget {
                   ),
                 ),
               ],
+              if (isOwner && item.status == ItemStatus.analyzed) ...[
+                const SizedBox(height: 16),
+                Card(
+                  color: item.isMatchingFailed
+                      ? colorScheme.errorContainer.withValues(alpha: 0.45)
+                      : colorScheme.secondaryContainer.withValues(alpha: 0.5),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              item.isMatchingFailed
+                                  ? Icons.warning_amber_rounded
+                                  : Icons.sync,
+                              color: item.isMatchingFailed
+                                  ? colorScheme.error
+                                  : colorScheme.primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                item.isMatchingFailed
+                                    ? 'Matching Needs Retry'
+                                    : 'Matching in Progress',
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          item.isMatchingFailed
+                              ? 'Automatic matching failed (${item.matchErrorCode ?? 'MATCH_FAILED'}). Retry matching to activate this item in the feed.'
+                              : 'This item has been analyzed and is queued for automatic matching before going live.',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 10),
+                        FilledButton.icon(
+                          onPressed: () => _retryMatching(context, ref, item),
+                          icon: const Icon(Icons.compare_arrows),
+                          label: Text(
+                            item.isMatchingFailed
+                                ? 'Retry Matching'
+                                : 'Run Matching Now',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
               if (isOwner) ...[
                 const SizedBox(height: 20),
                 Row(
@@ -397,6 +454,40 @@ class ItemDetailScreen extends ConsumerWidget {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not reach analysis service: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _retryMatching(
+    BuildContext context,
+    WidgetRef ref,
+    ItemModel item,
+  ) async {
+    try {
+      final response = await ref
+          .read(notificationActionsProvider)
+          .retryItemMatching(item.id);
+      ref.invalidate(itemDetailProvider(item.id));
+      ref.invalidate(feedItemsProvider);
+      ref.invalidate(myItemsProvider);
+      ref.invalidate(matchesListProvider);
+      ref.invalidate(impactCountersProvider);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              response.status >= 400
+                  ? 'Matching service returned HTTP ${response.status}. Try again later.'
+                  : 'Matching completed and item status updated.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not reach matching service: $e')),
         );
       }
     }

@@ -168,3 +168,39 @@ Deno.test("unrelated items score near zero", () => {
   const res = scoreCandidatePair(lostBottle, unrelated);
   assertEquals(res.totalScore <= 0.1, true);
 });
+
+Deno.test("DbLexicalHints integrates all 5 components without double-counting and never exposes OCR text in reason", () => {
+  const source: ScoringItemInput = {
+    id: "lost-id",
+    type: "lost",
+    title: "Campus Student Card",
+    category: "id_card",
+    colors: ["blue", "white"],
+    labels: ["Identity document"],
+    ocrText: "University ID ••••••42",
+  };
+  const candidate: ScoringItemInput = {
+    id: "found-id",
+    type: "found",
+    title: "Student Card Found",
+    category: "id_card",
+    colors: ["blue"],
+    labels: ["Identity document"],
+    ocrText: "University ID ••••••42",
+  };
+
+  const res = scoreCandidatePair(source, candidate, {
+    ftsScore: 0.7,
+    trigramScore: 0.65,
+    categoryScore: 1.0,
+    colorScore: 0.5,
+    labelScore: 1.0,
+  });
+
+  assertEquals(res.totalScore >= 0.75, true);
+  assertEquals(res.components.ftsRelevance >= 0.7, true);
+  assertEquals(res.components.categoryAgreement, 1.0);
+  assertEquals(res.reason.includes("matching label text"), true);
+  assertEquals(res.reason.includes("42"), false);
+  assertEquals(res.reason.includes("•"), false);
+});

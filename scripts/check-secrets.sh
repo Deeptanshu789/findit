@@ -71,7 +71,6 @@ for file in "${FILES[@]}"; do
   for pattern in "${SECRET_CONTENT_PATTERNS[@]}"; do
     if grep -En "$pattern" "$file" >/dev/null 2>&1; then
       echo "ERROR: Potential secret matching pattern [$pattern] found in: $file" >&2
-      grep -En "$pattern" "$file" >&2 || true
       FAILED=1
     fi
   done

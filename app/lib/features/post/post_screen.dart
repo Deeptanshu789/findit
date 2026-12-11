@@ -416,11 +416,26 @@ class _PostStatusCard extends StatelessWidget {
         statusIcon = Icons.document_scanner_outlined;
         accentColor = colorScheme.primary;
       case PostStage.analyzed:
-        statusTitle = 'Analyzed & Active';
-        statusSubtitle =
-            'Your item is live and indexed for campus lexical matching.';
-        statusIcon = Icons.check_circle_outline;
-        accentColor = colorScheme.primary;
+        if (item?.status == ItemStatus.analyzed) {
+          if (item?.isMatchingFailed == true) {
+            statusTitle = 'Analyzed — Match Retry Needed';
+            statusSubtitle =
+                'Analysis succeeded, but automatic matching failed (${item?.matchErrorCode ?? 'MATCH_FAILED'}). Open item details to retry matching.';
+            statusIcon = Icons.warning_amber_rounded;
+            accentColor = colorScheme.error;
+          } else {
+            statusTitle = 'Analyzed — Matching in Progress';
+            statusSubtitle = 'Your item is analyzed and queued for automatic matching. It goes live in the campus feed once matching completes.';
+            statusIcon = Icons.sync;
+            accentColor = colorScheme.primary;
+          }
+        } else {
+          statusTitle = 'Analyzed & Active';
+          statusSubtitle =
+              'Your item is live and indexed for campus lexical matching.';
+          statusIcon = Icons.check_circle_outline;
+          accentColor = colorScheme.primary;
+        }
       case PostStage.rejected:
         statusTitle = 'Photo Rejected';
         statusSubtitle =

@@ -12,8 +12,11 @@ flowchart LR
   App -->|4. JWT POST /analyze-item + clientAnalysis| Edge["Edge Function (analyze-item)"]
   Edge -->|5. Service-role download + 900 KB check| Storage
   Edge -->|6. HTTPS POST multipart + apikey| OcrSpace["OCR.space Engine 2"]
-  Edge -->|7. Validate clientAnalysis + mask OCR + update search fields| DB
-  DB -->|8. Live item status & FTS/trgm candidate search| App
+  Edge -->|7. Validate clientAnalysis + mask OCR + status=analyzed| DB
+  DB -->|8. AFTER UPDATE trigger + pg_net (Vault secrets)| MatchEdge["Edge Function (match-item)"]
+  MatchEdge -->|9. find_candidates + 5-component scoring + ON CONFLICT DO NOTHING| DB
+  DB -->|10. AFTER INSERT on matches -> notifications + status=active| Realtime["Supabase Realtime"]
+  Realtime -->|11. Live feed, matches, unread badge| App
 ```
 
 ## On-Device Visual Analysis (`app/lib/core/utils/image_labeling.dart`)
@@ -103,4 +106,23 @@ Retries use bounded exponential backoff (`400ms * 2^(attempt-1)`, max 3 attempts
   - Replaces `public.find_candidates(p_item_id uuid, p_limit int)` (restricted to `service_role`) using OR-joined `tsquery` (`ts_rank_cd`), `pg_trgm` `similarity`, category compatibility, and label/color Jaccard overlap.
   - **Explicit Scope**: This is lexical and attribute matching — **not** semantic embedding similarity. Legacy `public.item_vectors` from migration `20261210233500` is left untouched in schema history as deprecated/unused.
 - **TypeScript Scoring (`supabase/functions/_shared/scoring.ts`)**:
-  - `scoreCandidateMatch` computes an explainable normalized score in `[0, 1]` combining FTS relevance, trigram similarity, ML Kit label overlap, category agreement, dominant color overlap, and OCR keyword overlap (automatically redistributing OCR weight when neither item has OCR text), and emits a concise human-readable `reason` string.
+  - `scoreCandidatePair` computes an explainable normalized lexical/attribute ranking score in `[0, 1]` combining FTS relevance, trigram similarity, ML Kit label overlap, category agreement, dominant color overlap, and safe OCR keyword overlap (automatically redistributing OCR weight when neither item has OCR text), without ever exposing OCR text in `reason`.
+  - When integrating SQL `find_candidates` hints (`DbLexicalHints`), all 5 independent component scores (`fts_score`, `trigram_score`, `category_score`, `color_score`, `label_score`) are passed directly while SQL `lexical_score` is ignored to prevent double-counting.
+
+## Automatic Matching Engine & Live Notifications (`20261211040000` + `match-item`)
+
+1. **Async Trigger Flow (Option A)**:
+   - `analyze-item` ends with `status = 'analyzed'`.
+   - `trg_items_enqueue_matching` (`AFTER UPDATE OF status` when `OLD.status IS DISTINCT FROM 'analyzed' AND NEW.status = 'analyzed'`) calls `enqueue_item_matching(NEW.id)`.
+   - `enqueue_item_matching` reads `project_url` and `service_role_key` from `vault.decrypted_secrets`, marks `match_status = 'queued'`, increments `match_attempts`, and dispatches an async `net.http_post` to `/functions/v1/match-item` sending the secret in the `apikey` header only (no `Authorization: Bearer`).
+2. **Matching Edge Function (`supabase/functions/match-item/index.ts` & `_shared/matching.ts`)**:
+   - Configured in `supabase/config.jsonc` (`functions.match-item.verify_jwt = false`) and wrapped with `@supabase/server` `withSupabase({ auth: ['user', 'secret'] })`. Internal `secret` callers authenticate via `apikey` and use `ctx.supabaseAdmin`; user-triggered retries authenticate via JWKS-verified `Authorization: Bearer` JWT (`'user'` mode) and enforce owner-only authorization (`item.owner_id === ctx.userClaims.id`) before running matching. Unauthenticated, anonymous, publishable-only, non-owner, and invalid-credential requests fail with `401`/`403`.
+   - Fetches opposite-type `'active'` candidates via `find_candidates`, excludes same-owner items unconditionally, filters at `MATCH_SCORE_THRESHOLD` (`0.55` default), persists up to 5 qualifying matches using `ON CONFLICT (lost_item_id, found_item_id) DO NOTHING` (preserving existing `confirmed`/`rejected` rows), and flips `status = 'active'`, `match_status = 'completed'`, `matched_at = now()` **only after success**.
+   - On failure, `status` remains `'analyzed'` and `match_status = 'failed'` with `match_error_code` recorded.
+3. **Atomic Notifications & Reliability**:
+   - `trg_matches_create_notifications` (`AFTER INSERT ON public.matches`) inserts 1 notification per participant (`lost_item.owner_id`, `found_item.owner_id`) guarded by unique index `idx_notifications_user_match_unique` (`WHERE match_id IS NOT NULL`), sanitizing masked digits and never leaking OCR text.
+   - `pg_cron` job `findit-retry-analyzed-matching` runs `retry_failed_item_matching` every 2 minutes to inspect `net._http_response` failures and re-enqueue stale `'analyzed'` items.
+4. **Flutter Live Sync (`app/lib/features/matches/`)**:
+   - `matchesRealtimeSyncProvider` listens to `postgres_changes` on `public.matches` to refresh `matchesListProvider` and `matchDetailProvider` automatically.
+   - `notificationsStreamProvider` and `unreadNotificationsCountProvider` power the unread badge on the Matches tab and notifications bottom sheet (marking individual or all notifications `read = true` under RLS).
+   - Owners can trigger `match-item` manually from `ItemDetailScreen` if an item remains in `status = 'analyzed'`.

@@ -15,6 +15,7 @@ class MatchDetailScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(matchesRealtimeSyncProvider);
     final matchAsync = ref.watch(matchDetailProvider(matchId));
 
     return Scaffold(

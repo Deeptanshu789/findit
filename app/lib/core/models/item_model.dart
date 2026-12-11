@@ -130,6 +130,8 @@ class ItemModel {
     required this.updatedAt,
     this.ai,
     this.errorCode,
+    this.matchStatus,
+    this.matchErrorCode,
   });
 
   final String id;
@@ -144,11 +146,18 @@ class ItemModel {
   final DateTime updatedAt;
   final ItemAiData? ai;
   final String? errorCode;
+  final String? matchStatus;
+  final String? matchErrorCode;
 
   ItemCategory get category => ai?.category ?? ItemCategory.other;
 
+  bool get isMatchingFailed =>
+      status == ItemStatus.analyzed && matchStatus == 'failed';
+
   factory ItemModel.fromJson(Map<String, dynamic> json) {
     final aiRaw = json['ai'];
+    final rawMatchStatus = (json['match_status'] as String?)?.trim();
+    final rawMatchError = (json['match_error_code'] as String?)?.trim();
     return ItemModel(
       id: json['id'] as String,
       ownerId: json['owner_id'] as String,
@@ -164,6 +173,8 @@ class ItemModel {
       ),
       ai: aiRaw is Map<String, dynamic> ? ItemAiData.fromJson(aiRaw) : null,
       errorCode: json['error_code'] as String?,
+      matchStatus: rawMatchStatus?.isEmpty == true ? null : rawMatchStatus,
+      matchErrorCode: rawMatchError?.isEmpty == true ? null : rawMatchError,
     );
   }
 }

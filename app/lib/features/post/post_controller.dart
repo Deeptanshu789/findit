@@ -11,6 +11,7 @@ import '../../core/supabase/supabase_providers.dart';
 import '../../core/utils/image_compression.dart';
 import '../../core/utils/image_labeling.dart';
 import '../feed/feed_providers.dart';
+import '../matches/matches_providers.dart';
 import '../profile/profile_providers.dart';
 
 typedef ImageCompressor = Future<Uint8List> Function(String filePath);
@@ -361,6 +362,10 @@ class PostController extends Notifier<PostFlowState> {
       ref.invalidate(feedItemsProvider);
       ref.invalidate(myItemsProvider);
       ref.invalidate(impactCountersProvider);
+      if (updated.status == ItemStatus.active ||
+          updated.status == ItemStatus.resolved) {
+        ref.invalidate(matchesListProvider);
+      }
     }
   }
 

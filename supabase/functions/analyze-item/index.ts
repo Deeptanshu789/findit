@@ -226,20 +226,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
       throw new OcrSpaceError("OCR_SPACE_PROCESSING_FAILED", analyzedErr.message, 500);
     }
 
-    const { error: activeErr } = await serviceClient
-      .from("items")
-      .update({ status: "active" })
-      .eq("id", itemId);
-
-    if (activeErr) {
-      throw new OcrSpaceError("OCR_SPACE_PROCESSING_FAILED", activeErr.message, 500);
-    }
-
     logInfo({
       event: "analyze_item_completed",
       itemId,
       userId: callerId,
-      status: "active",
+      status: "analyzed",
       category: storedAi.category,
       containsId: storedAi.containsId,
       ocrProvider: storedAi.ocrProvider,
@@ -252,7 +243,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonResponse({
       ok: true,
       itemId,
-      status: "active",
+      status: "analyzed",
       ai: storedAi,
     });
   } catch (err) {
