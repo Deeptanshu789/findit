@@ -97,6 +97,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const { itemId, clientAnalysis } = parsedReq.data;
+  const requestId = crypto.randomUUID();
+
+  logInfo({
+    event: "analyze_item_request_received",
+    itemId,
+    requestId,
+  });
 
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
   for (let i = 0; i < token.length; i++) {
@@ -145,13 +152,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
-  // Idempotent short-circuit for already processed items; allow 'processing' or retrying 'failed'.
+  // Terminal or already analysed items must not trigger another OCR run.
   if (shouldSkipItemAnalysis(item.status)) {
     logInfo({
       event: "analyze_item_idempotent_skip",
       itemId,
       userId: callerId,
       status: item.status,
+      requestId,
     });
     return jsonResponse({
       ok: true,
@@ -161,15 +169,88 @@ Deno.serve(async (req: Request): Promise<Response> => {
     });
   }
 
-  try {
-    if (item.status === "failed") {
-      await serviceClient
-        .from("items")
-        .update({ status: "processing", error_code: null })
-        .eq("id", itemId);
+  // Claim the item atomically before downloading its image or invoking OCR.
+  const claimId = crypto.randomUUID();
+  const { data: claimed, error: claimError } = await serviceClient.rpc(
+    "claim_item_analysis",
+    {
+      p_item_id: itemId,
+      p_owner_id: callerId,
+      p_claim_id: claimId,
+    },
+  );
+
+  if (claimError) {
+    logError({
+      event: "analyze_item_claim_failed",
+      itemId,
+      userId: callerId,
+      requestId,
+      errorCode: "ANALYSIS_CLAIM_FAILED",
+      detail: claimError.message.slice(0, 200),
+    });
+    return jsonResponse({
+      ok: false,
+      itemId,
+      errorCode: "ANALYSIS_CLAIM_FAILED",
+    }, 500);
+  }
+
+  if (claimed !== true) {
+    const { data: latestItem, error: latestItemError } = await serviceClient
+      .from("items")
+      .select("status")
+      .eq("id", itemId)
+      .maybeSingle();
+
+    if (latestItemError) {
+      return jsonResponse({
+        ok: false,
+        itemId,
+        errorCode: "ANALYSIS_STATUS_FETCH_FAILED",
+      }, 500);
     }
 
-    logInfo({ event: "analyze_item_started", itemId, userId: callerId, status: "processing" });
+    if (!latestItem) {
+      return jsonResponse({
+        ok: false,
+        itemId,
+        errorCode: "ITEM_NOT_FOUND",
+      }, 404);
+    }
+
+    if (shouldSkipItemAnalysis(latestItem.status)) {
+      return jsonResponse({
+        ok: true,
+        alreadyProcessed: true,
+        itemId,
+        status: latestItem.status,
+      });
+    }
+
+    logInfo({
+      event: "analyze_item_already_in_progress",
+      itemId,
+      userId: callerId,
+      requestId,
+    });
+
+    return jsonResponse({
+      ok: false,
+      itemId,
+      errorCode: "ANALYSIS_ALREADY_IN_PROGRESS",
+    }, 409);
+  }
+
+  try {
+    logInfo({
+      event: "analyze_item_started",
+      itemId,
+      userId: callerId,
+      status: "processing",
+      requestId,
+      claimId,
+    });
 
     const { data: imageBlob, error: downloadError } = await serviceClient.storage
       .from("item-images")
@@ -213,17 +294,38 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ocr,
     });
 
-    const { error: analyzedErr } = await serviceClient
+    const { data: analyzedItem, error: analyzedErr } = await serviceClient
       .from("items")
       .update({
         status: "analyzed",
         ai: storedAi,
         error_code: null,
+        analysis_claim_id: null,
+        analysis_claimed_at: null,
       })
-      .eq("id", itemId);
+      .eq("id", itemId)
+      .eq("analysis_claim_id", claimId)
+      .select("id")
+      .maybeSingle();
 
     if (analyzedErr) {
       throw new OcrSpaceError("OCR_SPACE_PROCESSING_FAILED", analyzedErr.message, 500);
+    }
+
+    // An expired invocation must not overwrite a newer analysis attempt.
+    if (!analyzedItem) {
+      logInfo({
+        event: "analyze_item_stale_attempt_ignored",
+        itemId,
+        userId: callerId,
+        requestId,
+        claimId,
+      });
+      return jsonResponse({
+        ok: false,
+        itemId,
+        errorCode: "ANALYSIS_ATTEMPT_SUPERSEDED",
+      }, 409);
     }
 
     logInfo({
@@ -231,6 +333,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
       itemId,
       userId: callerId,
       status: "analyzed",
+      requestId,
+      claimId,
       category: storedAi.category,
       containsId: storedAi.containsId,
       ocrProvider: storedAi.ocrProvider,
@@ -251,18 +355,56 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const statusCode = err instanceof OcrSpaceError ? err.statusCode : 500;
     const message = err instanceof Error ? err.message : "Unexpected error";
 
-    await serviceClient
+    const { data: failedItem, error: failureUpdateError } = await serviceClient
       .from("items")
       .update({
         status: "failed",
         error_code: errorCode,
+        analysis_claim_id: null,
+        analysis_claimed_at: null,
       })
-      .eq("id", itemId);
+      .eq("id", itemId)
+      .eq("analysis_claim_id", claimId)
+      .select("id")
+      .maybeSingle();
+
+    if (failureUpdateError) {
+      logError({
+        event: "analyze_item_failure_persist_failed",
+        itemId,
+        userId: callerId,
+        requestId,
+        claimId,
+        detail: failureUpdateError.message.slice(0, 200),
+      });
+      return jsonResponse({
+        ok: false,
+        itemId,
+        errorCode: "ANALYSIS_FAILURE_PERSIST_FAILED",
+      }, 500);
+    }
+
+    if (!failedItem) {
+      logInfo({
+        event: "analyze_item_stale_failure_ignored",
+        itemId,
+        userId: callerId,
+        requestId,
+        claimId,
+      });
+      return jsonResponse({
+        ok: false,
+        itemId,
+        errorCode: "ANALYSIS_ATTEMPT_SUPERSEDED",
+      }, 409);
+    }
 
     logError({
       event: "analyze_item_failed",
       itemId,
       userId: callerId,
+      requestId,
+      claimId,
       status: "failed",
       errorCode,
       detail: message.slice(0, 200),

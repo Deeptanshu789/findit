@@ -22,12 +22,17 @@ alter table public.items
   add column if not exists last_match_attempt_at timestamptz,
   add column if not exists matched_at timestamptz;
 
--- Backfill already-active items cleanly without triggering updated_at noise
+-- Preserve existing updated_at values during this metadata-only backfill.
+-- The existing BEFORE UPDATE trigger would otherwise overwrite updated_at.
+alter table public.items disable trigger trg_items_updated_at;
+
 update public.items
 set match_status = 'completed',
     matched_at = coalesce(matched_at, updated_at)
 where status = 'active'
   and match_status = 'pending';
+
+alter table public.items enable trigger trg_items_updated_at;
 
 create index if not exists idx_items_analyzed_match_retry
   on public.items (status, match_status, last_match_attempt_at)
