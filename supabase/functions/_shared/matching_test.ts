@@ -326,7 +326,7 @@ Deno.test("createMatchItemHandler enforces @supabase/server ['user', 'secret'] a
     role?: string | null;
     isAnonymous?: boolean;
     expSeconds?: number;
-    key?: CryptoKey;
+    key?: Parameters<SignJWT["sign"]>[0];
   }): Promise<string> {
     const jwt = new SignJWT({
       ...(params.role === null ? {} : { role: params.role ?? "authenticated" }),
