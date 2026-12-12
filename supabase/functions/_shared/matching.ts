@@ -373,18 +373,17 @@ export function createSupabaseMatchingRepo(adminClient: SupabaseClient): Matchin
         a.lost_item_id.localeCompare(b.lost_item_id) ||
         a.found_item_id.localeCompare(b.found_item_id)
       );
-      // ON CONFLICT DO NOTHING preserves existing confirmed/rejected matches and
-      // only triggers trg_matches_create_notifications for newly inserted rows.
-      const { data, error } = await adminClient
-        .from("matches")
-        .upsert(orderedRows, {
-          onConflict: "lost_item_id,found_item_id",
-          ignoreDuplicates: true,
-        })
-        .select("id");
+      // Atomically lock referenced items in ascending UUID order, skip pairs
+      // whose items became resolved/expired/inactive concurrently, and insert
+      // remaining rows with ON CONFLICT DO NOTHING.
+      const { data, error } = await adminClient.rpc("insert_qualifying_matches", {
+        p_matches: orderedRows,
+      });
       if (error) throw new Error("MATCH_INSERT_FAILED");
       return {
-        insertedIds: (data ?? []).map((r: { id: string }) => r.id),
+        insertedIds: (data ?? []).map((r: { id: string } | string) =>
+          typeof r === "string" ? r : r.id
+        ),
       };
     },
 
